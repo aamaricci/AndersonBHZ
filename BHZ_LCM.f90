@@ -252,8 +252,11 @@ contains
   ! LOCAL_SCAN returns the sampled ratios, scales and spin indices
   ! as columns of a (4,nsamples) serial result. RUNNERS, if supplied,
   ! gives the stochastic counts for up and down (zero if unused).
+  ! LOCALIZER_ONLY returns after the periodic localizer scan; CHERN
+  ! is then zero and must not be interpreted as an LCM invariant.
   function LCM_SpinChern_numbers(spHup,spHdown,spHfull, &
-    marker_up,marker_down,sem,local_chern,local_scan,runners) result(chern)
+    marker_up,marker_down,sem,local_chern,local_scan,runners, &
+    localizer_only) result(chern)
     type(sparse_zmatrix_csr),optional,intent(in) :: spHup,spHdown,spHfull
     real(8),allocatable,optional,intent(out)     :: marker_up(:,:)
     real(8),allocatable,optional,intent(out)     :: marker_down(:,:)
@@ -261,21 +264,33 @@ contains
     real(8),allocatable,optional,intent(out)     :: local_chern(:)
     real(8),allocatable,optional,intent(out)     :: local_scan(:,:)
     integer,optional,intent(out)                 :: runners(2)
+    logical,optional,intent(in)                 :: localizer_only
     real(8),allocatable                          :: up(:,:),down(:,:)
     real(8),allocatable                          :: scan(:,:)
     real(8)                                      :: chern(2),errors(4)
     real(8)                                      :: local_values(2)
     integer                                      :: counts(2)
+    logical                                      :: only_localizer
     !
+    only_localizer = .false.
+    if(present(localizer_only))only_localizer = localizer_only
     if(present(sem))sem = 0d0
     if(present(runners))runners = 0
     if(topology_method=="localizer".and..not.bhz_pbc) &
       error stop "LCM_SpinChern_numbers: LOCALIZER requires PBC"
+    if(only_localizer.and..not.bhz_pbc)then
+      chern = 0d0
+      return
+    endif
     if(bhz_pbc.and.(present(local_chern).or.present(local_scan).or. &
-      topology_method=="localizer"))then
+      topology_method=="localizer".or.only_localizer))then
       call scan_localizer(spHup,spHdown,spHfull,local_values,scan)
       if(present(local_chern))allocate(local_chern,source=local_values)
       if(present(local_scan))call move_alloc(scan,local_scan)
+      if(only_localizer)then
+        chern = 0d0
+        return
+      endif
       if(topology_method=="localizer")then
         chern = local_values
         return

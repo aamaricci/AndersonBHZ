@@ -17,8 +17,9 @@ contains
 
 
   ! Compute and write the global real-space Chern diagnostics for the
-  ! selected solver. Lapack uses the stored eigensystem; Chebychev uses
-  ! caller-owned CSR matrices and can return its PBC maps for reuse.
+  ! selected solver. Lapack computes the invariant; Chebychev computes
+  ! only the periodic localizer in the main driver. Its LCM invariant
+  ! is reserved for a separate post-processing driver.
   ! Exact levels and the spectral gap are written only when available.
   subroutine write_Abhz_topology(spHup,spHdown,spHfull, &
     marker_up,marker_down)
@@ -42,7 +43,8 @@ contains
     endif
     !
     chern = LCM_SpinChern_numbers(spHup,spHdown,spHfull, &
-      marker_up,marker_down,sem,local_chern,local_scan,runners)
+      marker_up,marker_down,sem,local_chern,local_scan,runners, &
+      localizer_only=method=="chebychev")
     if(allocated(local_chern))then
       open(newunit=unit,file="localizer_eta_scan.dat",status="replace")
       write(unit,'(a)') "# 1.eta_over_eta_auto 2.eta 3.C_up 4.C_down"
@@ -60,6 +62,7 @@ contains
     endif
     !
     if(method=="lapack".and.spin_blocks/=0)call save_sector_levels()
+    if(method=="chebychev")return
     !
     spin_chern = 0.5d0*(chern(1)-chern(2))
     !
@@ -102,6 +105,7 @@ contains
     real(8),allocatable                          :: marker_spin(:,:)
     character(len=3)                             :: boundary
     !
+    if(method=="chebychev")return
     if(.not.with_lcm.or.topology_method=="localizer")return
     !
     if(.not.allocated(marker_up).or..not.allocated(marker_down)) &
