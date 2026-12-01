@@ -19,14 +19,12 @@ program anderson_bhz_2d
   USE BHZ_BUILD
   USE BHZ_SOLVE
   USE BHZ_LCM
-  USE BHZ_OBSERVABLES
   implicit none
   integer,parameter                :: Norb=2,Nspin=2
   real(8)                          :: z2
   !Solution
   real(8),dimension(:),allocatable :: dens_up,dens_down
   real(8),dimension(:),allocatable :: dens_full
-  real(8),allocatable               :: marker_up(:,:),marker_down(:,:)
   integer                          :: ilat,iorb,io
   type(sparse_zmatrix_csr),target  :: spHup,spHdown
   type(sparse_zmatrix_csr),target  :: spHfull
@@ -99,11 +97,6 @@ program anderson_bhz_2d
   call save_array("tz_"//str(idum)//".dat",Tzii)
   !
   !
-  write(*,*)"Get Abhz Chern"
-  call write_Abhz_topology(spHup,spHdown,spHfull,marker_up,marker_down)
-  write(*,*)"Get Abhz LCM"
-  call write_Abhz_lcm(spHup,spHdown,spHfull,marker_up,marker_down)
-
   !< Free memory:
   if(allocated(dens_up))deallocate(dens_up)
   if(allocated(dens_down))deallocate(dens_down)

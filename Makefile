@@ -21,6 +21,12 @@ endif
 
 GLOB_INC+=$(shell pkg-config --cflags edipack dmft_tools scifor)
 GLOB_LIB+=$(shell pkg-config --libs   edipack dmft_tools scifor)
+SCALAPACK_BLACS_LIB?=
+LCM_LIBS=${GLOB_LIB}
+ifneq ($(strip $(SCALAPACK_BLACS_LIB)),)
+LCM_LIBS=$(filter-out -lmkl_blacs_intelmpi_lp64,${GLOB_LIB}) \
+	$(SCALAPACK_BLACS_LIB)
+endif
 
 
 ifeq ($(PLAT),intel)
@@ -45,7 +51,7 @@ ifeq ($(BRANCH),_master)
 BRANCH=
 endif
 
-OBJS = COMMON.o BHZ_BUILD.o BHZ_SOLVE.o BHZ_SPECTRA.o BHZ_LOCALIZER.o BHZ_LCM.o BHZ_OBSERVABLES.o
+OBJS = COMMON.o BHZ_BUILD.o BHZ_SOLVE.o BHZ_SPECTRA.o BHZ_LOCALIZER.o BHZ_LCM.o
 
 F2PY=f2py
 
@@ -74,7 +80,7 @@ debug: compile
 
 
 
-compile: tb mf spectrum
+compile: tb mf spectrum lcm born
 	@echo ""
 	@echo "Done"
 	@echo ""
@@ -104,6 +110,28 @@ spectrum:
 	$(call colorecho,"created spectrum_$(EXE) in  $(DIREXE)", 1)
 	install -m 755 $(SPECTRUM_SCRIPT) $(DIREXE)/merge_spectrum_stats.py
 	$(call colorecho,"installed merge_spectrum_stats.py in $(DIREXE)", 1)
+
+
+# Seed-local serial LAPACK or distributed ScaLAPACK LCM post-processing.
+lcm:FLAG:=${FFLAG}
+lcm: ${OBJS}
+lcm:
+	@echo ""
+	$(call colorecho,"compiling lcm_$(EXE).f90 ", 3)
+	$(FC) ${OBJS} $(FLAG) drivers/lcm_$(EXE).f90 -o $(DIREXE)/lcm_$(EXE) ${GLOB_INC} ${LCM_LIBS}
+	$(call colorecho,"created lcm_$(EXE) in $(DIREXE)", 1)
+
+# Retain the former target name as an alias for the LCM executable.
+lcm-postprocess: lcm
+
+# Lattice Born, self-consistent Born, and single-site CPA driver.
+born:FLAG:=${FFLAG}
+born: ${OBJS} BHZ_BORN.o
+born:
+	@echo ""
+	$(call colorecho,"compiling born_$(EXE).f90 ", 3)
+	$(FC) ${OBJS} BHZ_BORN.o $(FLAG) drivers/born_$(EXE).f90 -o $(DIREXE)/born_$(EXE) ${GLOB_INC} ${GLOB_LIB}
+	$(call colorecho,"created born_$(EXE) in $(DIREXE)", 1)
 
 dmft:FLAG:=${FFLAG}
 dmft: ${OBJS}
@@ -137,8 +165,8 @@ BHZ_BUILD.o: COMMON.o
 BHZ_SOLVE.o: COMMON.o
 BHZ_SPECTRA.o: COMMON.o BHZ_BUILD.o
 BHZ_LOCALIZER.o: COMMON.o
-BHZ_LCM.o: COMMON.o BHZ_BUILD.o BHZ_SOLVE.o BHZ_LOCALIZER.o
-BHZ_OBSERVABLES.o: COMMON.o BHZ_BUILD.o BHZ_SOLVE.o BHZ_LCM.o
+BHZ_LCM.o: COMMON.o BHZ_BUILD.o BHZ_SOLVE.o
+BHZ_BORN.o: COMMON.o
 
 version:
 	@echo $(VER)

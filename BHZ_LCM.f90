@@ -1,8 +1,24 @@
 MODULE BHZ_LCM
+  ! Module guide:
+  ! 1. LCM_SpinChern_numbers and LCM_SpinChern_marker are generic public
+  !    entry points. LAPACK forms use the eigensystem held by BHZ_SOLVE;
+  !    ScaLAPACK forms take SCALAPACK_GRID and sparse Hamiltonians.
+  ! 2. Chern numbers and local Chern-marker maps are grouped by task.
+  !    Marker implementations are further grouped into OBC and PBC.
+  ! 3. The global single-point Chern number uses periodic-gauge twists.
+  !    Local maps select the OBC or PBC expression from BHZ_PBC.
+  !    ScaLAPACK evaluates the same expressions on block-cyclic matrices
+  !    and reduces only the site maps.
+  ! 4. Backend-specific algebra and numerical helpers are kept at the
+  !    end of the module.
+  !
+  ! References used by the real-space formulas are documented beside
+  ! their implementations: Ceresoli-Resta (2007), Bianco-Resta (2011),
+  ! and Bau-Marrazzo (2024).
   USE COMMON
   USE BHZ_BUILD, only: Sz
   USE BHZ_SOLVE
-  USE BHZ_LOCALIZER, only: periodic_localizer_chern,localizer_scale_bound
+  USE mpi
   implicit none
   private
 
@@ -11,15 +27,51 @@ MODULE BHZ_LCM
   !
   public :: LCM_SpinChern_numbers
   public :: LCM_SpinChern_marker
+  !
+  public :: scalapack_grid
+  public :: grid_init_scalapack
+  public :: grid_free_scalapack
+
+  type,public :: scalapack_grid
+    integer :: comm   = MPI_COMM_NULL
+    integer :: rank   =-1
+    integer :: nproc  = 0
+    integer :: context=-1
+    integer :: nprow  = 0
+    integer :: npcol  = 0
+    integer :: myrow  =-1
+    integer :: mycol  =-1
+    integer :: block  = 64
+    logical :: active = .false.
+  end type scalapack_grid
+
+
+  ! Global spin-Chern values. The LAPACK specific uses the current
+  ! BHZ_SOLVE state. The ScaLAPACK specific accepts a grid and CSR
+  ! Hamiltonians; its values are replicated on every MPI rank. Optional
+  ! marker outputs must be supplied as an up/down pair.
+  interface LCM_SpinChern_numbers
+    module procedure :: LCM_SpinChern_numbers_lapack
+    module procedure :: LCM_SpinChern_numbers_scalapack
+  end interface LCM_SpinChern_numbers
+
+
+  ! Local spin-Chern-marker maps. Both specifics return [Nx,Ny] maps;
+  ! the ScaLAPACK result is replicated on every MPI rank.
+  interface LCM_SpinChern_marker
+    module procedure :: LCM_SpinChern_marker_lapack
+    module procedure :: LCM_SpinChern_marker_scalapack
+  end interface LCM_SpinChern_marker
+
+  real(8),parameter  :: scalapack_mu_tol=1d-12
+  real(8),parameter  :: scalapack_spin_tol=1d-10
 
 
 contains
 
-
-
-  !####################################################################
-  !                 H(k) ==>   C   and  C_\sigma
-  !####################################################################
+  !==================================================================
+  ! CLEAN-BLOCH CHERN NUMBERS
+  !==================================================================
   !+------------------------------------------------------------------+
   ! Compute the Chern number of a clean Bloch Hamiltonian on a periodic
   ! k mesh. The method sums gauge-invariant discretized Berry fluxes
@@ -121,6 +173,7 @@ contains
       linspace(0d0,pi2,Nky,iend=.false.),&
       BerryCurvature(:Nkx,:Nky))
   end function Bloch_Chern
+
 
   !+------------------------------------------------------------------+
   ! Compute a spin-resolved Chern number of a clean Bloch Hamiltonian on
@@ -231,712 +284,178 @@ contains
 
 
 
-
-
-
-  !####################################################################
-  !                 H(i,j)  ==>   C   and  C_\sigma
-  !####################################################################
-  ! Return the two real-space, single-point Chern invariants associated
-  ! with the physical up/down sectors selected by SPIN_BLOCKS.
-  ! Lapack works from occupied eigenvectors;
-  ! Chebychev applies the polynomial projector to the supplied CSR matrices without forming P.
-  ! The invariant always uses periodic-gauge transport, also for an OBC H.
-  ! TOPOLOGY_METHOD selects the single-point value, stochastic trace,
-  ! or periodic localizer. Optional PBC maps are supplied only for
-  ! the deterministic Chebychev single-point path with WITH_LCM.
-  ! SEM, if supplied, returns sampling errors for up, down, total,
-  ! and the spin half-difference. The computation is serial.
-  ! LOCAL_CHERN returns the companion periodic localizer when
-  ! requested. It stays unallocated for open boundaries.
-  ! LOCAL_SCAN returns the sampled ratios, scales and spin indices
-  ! as columns of a (4,nsamples) serial result. RUNNERS, if supplied,
-  ! gives the stochastic counts for up and down (zero if unused).
-  ! LOCALIZER_ONLY returns after the periodic localizer scan; CHERN
-  ! is then zero and must not be interpreted as an LCM invariant.
-  function LCM_SpinChern_numbers(spHup,spHdown,spHfull, &
-    marker_up,marker_down,sem,local_chern,local_scan,runners, &
-    localizer_only) result(chern)
-    type(sparse_zmatrix_csr),optional,intent(in) :: spHup,spHdown,spHfull
-    real(8),allocatable,optional,intent(out)     :: marker_up(:,:)
-    real(8),allocatable,optional,intent(out)     :: marker_down(:,:)
-    real(8),optional,intent(out)                 :: sem(4)
-    real(8),allocatable,optional,intent(out)     :: local_chern(:)
-    real(8),allocatable,optional,intent(out)     :: local_scan(:,:)
-    integer,optional,intent(out)                 :: runners(2)
-    logical,optional,intent(in)                 :: localizer_only
-    real(8),allocatable                          :: up(:,:),down(:,:)
-    real(8),allocatable                          :: scan(:,:)
-    real(8)                                      :: chern(2),errors(4)
-    real(8)                                      :: local_values(2)
-    integer                                      :: counts(2)
-    logical                                      :: only_localizer
-    !
-    only_localizer = .false.
-    if(present(localizer_only))only_localizer = localizer_only
-    if(present(sem))sem = 0d0
-    if(present(runners))runners = 0
-    if(topology_method=="localizer".and..not.bhz_pbc) &
-      error stop "LCM_SpinChern_numbers: LOCALIZER requires PBC"
-    if(only_localizer.and..not.bhz_pbc)then
-      chern = 0d0
-      return
-    endif
-    if(bhz_pbc.and.(present(local_chern).or.present(local_scan).or. &
-      topology_method=="localizer".or.only_localizer))then
-      call scan_localizer(spHup,spHdown,spHfull,local_values,scan)
-      if(present(local_chern))allocate(local_chern,source=local_values)
-      if(present(local_scan))call move_alloc(scan,local_scan)
-      if(only_localizer)then
-        chern = 0d0
-        return
-      endif
-      if(topology_method=="localizer")then
-        chern = local_values
-        return
-      endif
-    endif
-    !
-    !
-    select case(topology_method)
-    case("stochastic")
-      call sparse_global_chern(spHup,spHdown,spHfull,.true.,chern,errors,counts)
-      if(present(sem))sem = errors
-      if(present(runners))runners = counts
-      return
-    end select
-    !
-    select case(method)
-     case default;error stop "LCM_SpinChern_numbers: invalid METHOD"
-     case("lapack")
-      call LCM_SpinChern_numbers_lapack(chern)
-     case("chebychev")
-      if(.not.(bhz_pbc.and.with_lcm.and. &
-        (present(marker_up).or.present(marker_down))))then
-        call sparse_global_chern(spHup,spHdown,spHfull,.false.,chern,errors,counts)
-        return
-      endif
-      !Get Marker--> integrate and get the corresponding C_s
-      ! For an exact P, U_occ^H V_b = I. Thus the trace of
-      ! [B_1,B_2] P reproduces the LAPACK dual-state inner products.
-      ! Sum the periodic diagonal and undo its Nlat normalization.
-      call LCM_SpinChern_marker_chebychev(up,down,spHup,spHdown,spHfull,periodic=.true.)
-      chern = [sum(up),sum(down)]/Nlat
-      if(bhz_pbc)then
-        if(present(marker_up))call move_alloc(up,marker_up)
-        if(present(marker_down))call move_alloc(down,marker_down)
-      endif
-    end select
-  end function LCM_SpinChern_numbers
-
-
-  ! Use one common energy scale for both sectors. In automatic mode
-  ! preserve the result at eta_auto in the historical scalar outputs.
-  subroutine scan_localizer(spHup,spHdown,spHfull,chern,scan)
-    type(sparse_zmatrix_csr),optional,intent(in) :: spHup,spHdown,spHfull
-    real(8),intent(out)                          :: chern(2)
-    real(8),allocatable,intent(out)              :: scan(:,:)
-    real(8),parameter                            :: ratios(9) = &
-      [0.25d0,0.35d0,0.45d0,0.50d0,0.55d0,0.65d0,0.80d0,1d0,1.25d0]
-    real(8)                                      :: bound,scale
-    integer                                      :: n,i,reference
-    !
-    select case(spin_blocks)
-    case(0)
-      if(.not.present(spHfull))error stop "scan_localizer: missing SPHFULL"
-      bound = localizer_scale_bound(spHfull)
-    case(1,2)
-      if(.not.present(spHup))error stop "scan_localizer: missing SPHUP"
-      bound = localizer_scale_bound(spHup)
-      if(spin_blocks==2)then
-        if(.not.present(spHdown))error stop "scan_localizer: missing SPHDOWN"
-        bound = max(bound,localizer_scale_bound(spHdown))
-      endif
-    case default
-      error stop "scan_localizer: invalid SPIN_BLOCKS"
-    end select
-    if(.not.(bound>0d0))error stop "scan_localizer: zero automatic scale"
-    n = 1
-    reference = 1
-    if(localizer_scale==0d0)then
-      n = size(ratios)
-      reference = findloc(ratios,1d0,dim=1)
-    endif
-    allocate(scan(4,n))
-    do i=1,n
-      scale = localizer_scale
-      if(localizer_scale==0d0)scale = ratios(i)*bound
-      scan(1:2,i) = [scale/bound,scale]
-      select case(spin_blocks)
-      case(0)
-        scan(3,i) = periodic_localizer_chern(spHfull,4,1,scale)
-        scan(4,i) = periodic_localizer_chern(spHfull,4,2,scale)
-      case(1,2)
-        scan(3,i) = periodic_localizer_chern(spHup,2,1,scale)
-        if(spin_blocks==1)then
-          scan(4,i) = -scan(3,i)
-        else
-          scan(4,i) = periodic_localizer_chern(spHdown,2,1,scale)
-        endif
-      end select
-    enddo
-    chern = scan(3:4,reference)
-  end subroutine scan_localizer
-
-
-  ! Select the CSR spin representation for the global topology.
-  ! In mode 0 the trace uses the same full-matrix filter as the map.
-  subroutine sparse_global_chern(spHup,spHdown,spHfull, &
-    stochastic,chern,sem,counts)
-    type(sparse_zmatrix_csr),optional,intent(in) :: spHup,spHdown,spHfull
-    logical,intent(in)                           :: stochastic
-    real(8),intent(out)                          :: chern(2),sem(4)
-    integer,intent(out)                          :: counts(2)
-    real(8)                                     :: values(2),errors(4)
-    real(8)                                     :: tolerance
-    integer                                     :: probe_seed,nused
-    !
-    sem = 0d0
-    counts = 0
-    tolerance = topology_sem_tol
-    ! Independent streams give SEM_spin = hypot(SEM_up,SEM_down)/2.
-    if(spin_blocks==2)tolerance = sqrt(2d0)*tolerance
-    if(stochastic)then
-      if(topology_runners<2) &
-        error stop "sparse_global_chern: TOPOLOGY_RUNNERS must be at least 2"
-      ! Separate the probe stream from the seed used to build the disorder.
-      probe_seed = ieor(iand(idum,1073741823),1073741824)
-      call mersenne_init(probe_seed)
-    endif
-    select case(spin_blocks)
-    case(0)
-      if(.not.present(spHfull))error stop "sparse_global_chern: missing SPHFULL"
-      call trace_chern_chebychev(spHfull,4,stochastic,tolerance, &
-        chern,sem,nused)
-      counts = nused
-    case(1,2)
-      if(.not.present(spHup))error stop "sparse_global_chern: missing SPHUP"
-      if(spin_blocks==2.and..not.present(spHdown)) &
-        error stop "sparse_global_chern: missing SPHDOWN"
-      call trace_chern_chebychev(spHup,2,stochastic,tolerance, &
-        values,errors,counts(1))
-      chern(1) = values(1)
-      sem(1) = errors(1)
-      if(spin_blocks==1)then
-        counts(2) = counts(1)
-        chern(2) = -chern(1)
-        sem(2) = sem(1)
-        sem(4) = sem(1)
-      else
-        if(stochastic)call mersenne_init(ieor(probe_seed,536870912))
-        call trace_chern_chebychev(spHdown,2,stochastic,tolerance, &
-          values,errors,counts(2))
-        chern(2) = values(1)
-        sem(2) = errors(1)
-        sem(3) = hypot(sem(1),sem(2))
-        sem(4) = 0.5d0*sem(3)
-      endif
-    case default
-      error stop "sparse_global_chern: invalid SPIN_BLOCKS"
-    end select
-  end subroutine sparse_global_chern
-
-  ! Return the two local real-space Chern-marker maps with shape
-  ! [Nx,Ny]. Lapack constructs them from occupied eigenvectors;
-  ! Chebychev evaluates the corresponding projector expressions by
-  ! sparse matrix-vector products. Boundary conditions follow BHZ_PBC.
-  ! The full CSR path for SPIN_BLOCKS=0 currently requires conserved Sz.
-  subroutine LCM_SpinChern_marker(marker_up,marker_down,spHup,spHdown,spHfull)
-    real(8),dimension(:,:),allocatable,intent(out) :: marker_up
-    real(8),dimension(:,:),allocatable,intent(out) :: marker_down
-    type(sparse_zmatrix_csr),optional,intent(in)   :: spHup,spHdown,spHfull
-    !
-    select case(method)
-     case default;error stop "LCM_SpinChern_marker: invalid METHOD"
-     case("lapack")
-      call LCM_SpinChern_marker_lapack(marker_up,marker_down)
-     case("chebychev")
-      call LCM_SpinChern_marker_chebychev(marker_up,marker_down,spHup,spHdown,spHfull,bhz_pbc)
-    end select
-  end subroutine LCM_SpinChern_marker
-
-
-
-
-
+  !==================================================================
+  ! GLOBAL SINGLE-POINT CHERN NUMBERS
+  !==================================================================
+  ! Return the two serial LAPACK single-point Chern invariants for the
+  ! physical spin sectors selected by SPIN_BLOCKS. Eigenvectors and
+  ! spectra must already be present in BHZ_SOLVE module state.
+  !
   ! Implement the dense branch of LCM_SpinChern_numbers. Conserved-spin
   ! modes use their occupied bases; full mode splits the occupied space
   ! through the spectrum of P Sz P.
-  subroutine LCM_SpinChern_numbers_lapack(chern)
+  function LCM_SpinChern_numbers_lapack() result(chern)
     real(8) :: chern(2)
-    !
+    if(method/="lapack")error stop "LCM_SpinChern_numbers: serial LCM requires LAPACK"
     select case(spin_blocks)
      case(1)
-      call setup_occupied_bases()
-      chern(1) = single_point_chern_basis(Uocc_up)
+      call setup_occupied_bases_lapack()
+      chern(1) = single_point_chern_basis_lapack(Uocc_up)
       chern(2) = -chern(1)
      case(2)
-      call setup_occupied_bases()
-      chern(1) = single_point_chern_basis(Uocc_up)
-      chern(2) = single_point_chern_basis(Uocc_down)
+      call setup_occupied_bases_lapack()
+      chern(1) = single_point_chern_basis_lapack(Uocc_up)
+      chern(2) = single_point_chern_basis_lapack(Uocc_down)
      case(0)
       if(.not.allocated(U).or..not.allocated(E)) &
         error stop "LCM_SpinChern_numbers: full eigensystem is not set"
-      chern(1) = single_point_spin_chern(spin=2)
-      chern(2) = single_point_spin_chern(spin=1)
+      chern(1) = single_point_spin_chern_lapack(spin=2)
+      chern(2) = single_point_spin_chern_lapack(spin=1)
      case default
       error stop "LCM_SpinChern_numbers: invalid SPIN_BLOCKS"
     end select
-  end subroutine LCM_SpinChern_numbers_lapack
+  end function LCM_SpinChern_numbers_lapack
 
 
 
-
-
-
-
-
-
-  ! Implement the dense branch of LCM_SpinChern_marker. It dispatches
-  ! to OBC position commutators or PBC dual states and handles the three
-  ! SPIN_BLOCKS representations internally.
-  subroutine LCM_SpinChern_marker_lapack(marker_up,marker_down)
-    real(8),dimension(:,:),allocatable,intent(out) :: marker_up
-    real(8),dimension(:,:),allocatable,intent(out) :: marker_down
-    !
-    select case(spin_blocks)
-     case(1)
-      call setup_occupied_bases()
-      if(bhz_pbc)then
-        call pbc_local_chern_marker_basis(Uocc_up,2,marker_up)
-      else
-        call obc_local_chern_marker_basis(Uocc_up,2,marker_up)
-      endif
-      allocate(marker_down,source=-marker_up)
-     case(2)
-      call setup_occupied_bases()
-      if(bhz_pbc)then
-        call pbc_local_chern_marker_basis(Uocc_up,2,marker_up)
-        call pbc_local_chern_marker_basis(Uocc_down,2,marker_down)
-      else
-        call obc_local_chern_marker_basis(Uocc_up,2,marker_up)
-        call obc_local_chern_marker_basis(Uocc_down,2,marker_down)
-      endif
-     case(0)
-      if(bhz_pbc)then
-        call pbc_local_spin_chern_marker(spin=2,lcm=marker_up)
-        call pbc_local_spin_chern_marker(spin=1,lcm=marker_down)
-      else
-        call obc_local_spin_chern_marker(spin=2,lcm=marker_up)
-        call obc_local_spin_chern_marker(spin=1,lcm=marker_down)
-      endif
-     case default
-      error stop "LCM_SpinChern_marker: invalid SPIN_BLOCKS"
-    end select
-  end subroutine LCM_SpinChern_marker_lapack
-
-
-  ! Implement the sparse branch of LCM_SpinChern_marker. It selects the
-  ! required spin-block CSR matrices and reconstructs the down map by
-  ! time reversal in mode 1; PERIODIC selects the geometric kernel.
-  subroutine LCM_SpinChern_marker_chebychev(marker_up,marker_down,spHup,spHdown,spHfull,periodic)
-    real(8),allocatable,intent(out)              :: marker_up(:,:)
-    real(8),allocatable,intent(out)              :: marker_down(:,:)
+  ! Calculate the two spin-resolved single-point LCM values.
+  ! The Hamiltonian is supplied as the existing sparse CSR object and
+  ! converted directly into local block-cyclic pieces. Dense matrices
+  ! remain in their local distributed storage; no global gather occurs.
+  !
+  ! SPIN_BLOCKS=1 diagonalizes the up block and obtains down by time
+  ! reversal. SPIN_BLOCKS=2 solves both blocks. SPIN_BLOCKS=0 solves
+  ! the full Hamiltonian, diagonalizes P Sz P, then evaluates both
+  ! projected spin sectors. CHERN is replicated on all ranks.
+  ! MARKER_UP and MARKER_DOWN are optional but must be supplied
+  ! together; each replicated result has shape [Nx,Ny]. They use the
+  ! same PBC dual-state or OBC projector expression as the LAPACK map.
+  ! No dense matrix is gathered: only the small site maps are reduced.
+  function LCM_SpinChern_numbers_scalapack(grid,spHup,spHdown,spHfull,marker_up,marker_down) result(chern)
+    type(scalapack_grid),intent(in)              :: grid
     type(sparse_zmatrix_csr),optional,intent(in) :: spHup,spHdown,spHfull
-    logical,intent(in)                          :: periodic
-    real(8),allocatable                         :: maps(:,:,:)
+    real(8),allocatable,optional,intent(out)     :: marker_up(:,:)
+    real(8),allocatable,optional,intent(out)     :: marker_down(:,:)
+    real(8)                                      :: chern(2)
+    complex(8),allocatable                       :: uocc(:,:)
+    integer                                      :: nocc
+    logical                                      :: want_map
+    !
+    if(.NOT.grid%active)error stop "LCM_SpinChern_numbers: inactive ScaLAPACK grid"
+    want_map=present(marker_up).OR.present(marker_down)
+    if(want_map.AND.(.NOT.present(marker_up).OR..NOT.present(marker_down)))error stop "LCM_SpinChern_numbers: both marker maps are required"
     !
     select case(spin_blocks)
-     case(1,2)
-      if(.not.present(spHup))error stop "LCM Chebychev: SPHUP is required"
-      if(spin_blocks==2.and..not.present(spHdown))error stop "LCM Chebychev: SPHDOWN is required"
+     case default ; error stop "LCM_SpinChern_numbers: invalid SPIN_BLOCKS"
       !
-      call local_chern_chebychev(spHup,2,periodic,maps)
-      allocate(marker_up,source=maps(:,:,1))
+     case(1)
+      if(.not.present(spHup))error stop "LCM_SpinChern_numbers: missing SPHUP"
       !
-      if(spin_blocks==1)then
+      call occupied_basis_scalapack(grid,spHup,uocc,nocc)
+      chern(1)=single_point_chern_scalapack(grid,uocc,nocc,2)
+      chern(2)=-chern(1)
+      if(want_map)then
+        call single_point_marker_map_scalapack(grid,uocc,nocc,2,marker_up)
         allocate(marker_down,source=-marker_up)
-      else
-        call local_chern_chebychev(spHdown,2,periodic,maps)
-        allocate(marker_down,source=maps(:,:,1))
       endif
+      !
+      !
+     case(2)
+      if(.not.present(spHup).or..not.present(spHdown))error stop "LCM_SpinChern_numbers: missing spin CSR matrix"
+      !Up
+      call occupied_basis_scalapack(grid,spHup,uocc,nocc)
+      chern(1)=single_point_chern_scalapack(grid,uocc,nocc,2)
+      if(want_map)call single_point_marker_map_scalapack(grid,uocc,nocc,2,marker_up)
+      deallocate(uocc)
+      !Dw
+      call occupied_basis_scalapack(grid,spHdown,uocc,nocc)
+      chern(2)=single_point_chern_scalapack(grid,uocc,nocc,2)
+      if(want_map)call single_point_marker_map_scalapack(grid,uocc,nocc,2,marker_down)
+      !
       !
      case(0)
-      if(.not.present(spHfull))error stop "LCM Chebychev: SPHFULL is required"
-      call local_chern_chebychev(spHfull,4,periodic,maps)
-      allocate(marker_up,source=maps(:,:,1))
-      allocate(marker_down,source=maps(:,:,2))
+      if(.not.present(spHfull))error stop "LCM_SpinChern_numbers: missing SPHFULL"
       !
-     case default
-      error stop "LCM Chebychev: invalid SPIN_BLOCKS"
+      call occupied_basis_scalapack(grid,spHfull,uocc,nocc)
+      chern=single_point_spin_chern_scalapack(grid,uocc,nocc,marker_up,marker_down)
+      !
     end select
-  end subroutine LCM_SpinChern_marker_chebychev
+  end function LCM_SpinChern_numbers_scalapack
 
 
-  ! Evaluate all spin-resolved local marker maps of one sparse
-  ! Hamiltonian using the Chebychev Fermi projector. This common wrapper
-  ! validates Sz conservation, selects OBC/PBC and reshapes the
-  ! diagonal.
-  subroutine local_chern_chebychev(spH,ninternal,periodic,maps)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: ninternal
-    logical,intent(in)                 :: periodic
-    real(8),allocatable,intent(out)     :: maps(:,:,:)
-    real(8),allocatable                :: diagonal(:)
-    integer,allocatable                :: rows(:)
-    integer                            :: n,i,ilat,ix,iy,ispin
+
+
+
+
+
+
+
+
+
+
+  !==================================================================
+  ! SINGLE-POINT CHERN FORMULAS
+  !==================================================================
+  !+------------------------------------------------------------------+
+  !Evaluate CHERN NUMBER using single point approximation
+  !Ref. Ceresoli-Resta (2007)
+  !<https://journals.aps.org/prb/abstract/10.1103/PhysRevB.76.012405>
+  !+------------------------------------------------------------------+
+  function single_point_chern_lapack(method) result(sp_chern)
+    character(len=*),optional                 :: method
+    real(8)                                   :: sp_chern
     !
-    n = spH%Nrow
-    call check_chern_csr(spH,ninternal)
+    character(len=1)                          :: method_
+    real(8),dimension(2)                      :: b1,b2
+    complex(8),dimension(:,:),allocatable     :: Ub1,Ub2,Umb1,Umb2
+    complex(8),dimension(:,:),allocatable     :: Vb1,Vb2,Vmb1,Vmb2
+    complex(8)                                :: sum_chern
+    integer                                   :: i,j
     !
-    rows = arange(1,n)
-    allocate(diagonal(n))
-    call setup_fermi_chebychev(spH)
-    if(periodic)then
-      call pbc_local_chern_chebychev(spH,rows,ninternal,diagonal)
+    method_='s' ;if(present(method))method_=method
+    !
+    call check_dimension("single_point_chern_lapack")
+    call assert_shape(U,[size(U,1),Nlso],"single_point_chern_lapack","U")
+    !
+    call TB_get_bk(b1,b2)
+    !
+    call start_timer("single_point_chern_lapack")
+    !
+    Ub1 = periodic_gauge_lapack(U,b1)
+    Ub2 = periodic_gauge_lapack(U,b2)
+    !
+    Vb1 = dual_state_lapack(U,Ub1)
+    Vb2 = dual_state_lapack(U,Ub2)
+    !
+    sum_chern = zero
+    if(to_lower(method_)=='s')then
+      Umb1 = periodic_gauge_lapack(U,-b1)
+      Umb2 = periodic_gauge_lapack(U,-b2)
+      Vmb1 = dual_state_lapack(U,Umb1)
+      Vmb2 = dual_state_lapack(U,Umb2)
+      do i=1,Nocc
+        sum_chern = sum_chern + dot_product((Vmb1(:,i)-Vb1(:,i)),(Vmb2(:,i)-Vb2(:,i)))/4d0
+      enddo
     else
-      call obc_local_chern_chebychev(spH,rows,ninternal,diagonal)
-    endif
-    !
-    allocate(maps(Nx,Ny,ninternal/2),source=0d0)
-    do i=1,n
-      ilat = (i-1)/ninternal+1
-      ix = modulo(ilat-1,Nx)+1
-      iy = (ilat-1)/Nx+1
-      ispin = modulo(i-1,ninternal)/2+1
-      maps(ix,iy,ispin) = maps(ix,iy,ispin)+diagonal(i)
-    enddo
-  end subroutine local_chern_chebychev
-
-
-  ! Validate the site-major CSR layout and spin conservation.
-  subroutine check_chern_csr(spH,ninternal)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: ninternal
-    integer                            :: n,i,j,k
-    !
-    n = spH%Nrow
-    if(n/=Nlat*ninternal.or.spH%Ncol/=n.or..not.spH%status) &
-      error stop "check_chern_csr: invalid SPH"
-    if(ninternal/=4)return
-    do i=1,n
-      do k=1,spH%row(i)%Size
-        j = spH%row(i)%cols(k)
-        if(modulo(i-1,4)/2==modulo(j-1,4)/2)cycle
-        if(spH%row(i)%vals(k)/=zero) &
-          error stop "LCM Chebychev: SPHFULL must conserve Sz"
+      do i=1,Nocc
+        sum_chern = sum_chern + dot_product(Vb1(:,i),Vb2(:,i))
       enddo
-    enddo
-  end subroutine check_chern_csr
-
-
-  ! Accumulate the global periodic Chern trace without a marker map.
-  ! Use the canonical basis or TOPOLOGY_RUNNERS complex phase probes.
-  ! SEM includes the covariance of the two sectors in full mode.
-  subroutine trace_chern_chebychev(spH,ninternal,stochastic,tolerance, &
-    chern,sem,nused)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: ninternal
-    logical,intent(in)                 :: stochastic
-    real(8),intent(in)                  :: tolerance
-    real(8),intent(out)                 :: chern(2),sem(4)
-    integer,intent(out)                 :: nused
-    integer,allocatable                :: rows(:)
-    complex(8),allocatable             :: phase(:,:),probe(:),pp(:)
-    complex(8),allocatable             :: dx(:),dy(:),work(:)
-    real(8),allocatable                :: angle(:)
-    real(8)                            :: sample(4),mean(4),m2(4),delta(4)
-    real(8)                            :: max_residual
-    integer                            :: n,nruns,irun,i,s,max_iterations
-    integer                            :: minruns,stable,sem_index
+    end if
     !
-    call check_chern_csr(spH,ninternal)
-    n = spH%Nrow
-    rows = arange(1,n)
-    nruns = n
-    if(stochastic)nruns = topology_runners
-    minruns = min(topology_min_runners,nruns)
-    sem_index = merge(4,1,ninternal==4)
-    stable = 0
-    nused = 0
-    allocate(probe(n),pp(n),dx(n),dy(n),work(n))
-    if(stochastic)allocate(angle(n))
-    phase = chern_twist_phases(ninternal)
-    call setup_fermi_chebychev(spH)
-    chern = 0d0
-    sem = 0d0
-    mean = 0d0
-    m2 = 0d0
-    max_iterations = 0
-    max_residual = 0d0
-    probe = zero
-    !
-    ! Cyclicity and Hermiticity give Tr([Dx,Dy] P) =
-    ! 2i Im Tr(Dx Dy P) in each conserved spin sector.
-    call start_timer("trace_chern_chebychev")
-    do irun=1,nruns
-      if(stochastic)then
-        call mt_random(angle)
-        angle = pi2*angle
-        probe = cmplx(cos(angle),sin(angle),8)
-      else
-        probe(irun) = one
-      endif
-      call apply_fermi_chebychev(spH,rows,probe,pp)
-      call apply_dual_difference(spH,rows,phase(:,1),probe,dx,work, &
-        max_iterations,max_residual)
-      call apply_dual_difference(spH,rows,phase(:,2),pp,dy,work, &
-        max_iterations,max_residual)
-      sample = 0d0
-      do i=1,n
-        s = modulo(i-1,ninternal)/2+1
-        sample(s) = sample(s)+aimag(conjg(dx(i))*dy(i))/pi
-      enddo
-      if(stochastic)then
-        sample(3) = sum(sample(:2))
-        sample(4) = 0.5d0*(sample(1)-sample(2))
-        delta = sample-mean
-        mean = mean+delta/irun
-        m2 = m2+delta*(sample-mean)
-        nused = irun
-        if(irun>=minruns.and.tolerance>0d0)then
-          sem = sqrt(max(m2,0d0)/(dble(irun)*dble(irun-1)))
-          if(sem(sem_index)<=tolerance)then
-            stable = stable+1
-          else
-            stable = 0
-          endif
-          if(stable==2)exit
-        endif
-      else
-        chern = chern+sample(:2)
-        probe(irun) = zero
-      endif
-      call eta(irun,nruns)
-    enddo
     call stop_timer()
-    if(stochastic)then
-      chern = mean(:2)
-      sem = sqrt(max(m2,0d0)/(dble(nused)*dble(nused-1)))
-    endif
-    write(*,*) "Chern trace: max CG steps and residual =", &
-      max_iterations,max_residual
-  end subroutine trace_chern_chebychev
-
-
-  ! Return the two positive periodic twists in the site-major basis.
-  function chern_twist_phases(ninternal) result(phase)
-    integer,intent(in)     :: ninternal
-    complex(8),allocatable :: phase(:,:)
-    real(8),allocatable    :: r(:,:),angle(:)
-    real(8)                :: b(2,2)
-    integer                :: j
     !
-    r = TB_build_Rcoord([Nx,Ny],ninternal=ninternal)
-    call TB_get_bk(b(:,1),b(:,2))
-    allocate(phase(size(r,1),2))
-    do j=1,2
-      angle = matmul(r,b(:,j))
-      phase(:,j) = cmplx(cos(angle),sin(angle),8)
-    enddo
-  end function chern_twist_phases
-
-
-  ! Apply the symmetric difference of the two dual actions to V.
-  subroutine apply_dual_difference(spH,rows,phase,v,w,work, &
-    max_iterations,max_residual)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: rows(:)
-    complex(8),intent(in)              :: phase(:),v(:)
-    complex(8),intent(out)             :: w(:),work(:)
-    integer,intent(inout)              :: max_iterations
-    real(8),intent(inout)              :: max_residual
+    sp_chern = dimag(sum_chern)/pi
     !
-    call apply_dual_chebychev(spH,rows,phase,v,w, &
-      max_iterations,max_residual)
-    call apply_dual_chebychev(spH,rows,conjg(phase),v,work, &
-      max_iterations,max_residual)
-    w = 0.5d0*(w-work)
-  end subroutine apply_dual_difference
+  end function single_point_chern_lapack
 
 
-  ! Evaluate the OBC marker diagonal from P_M[X,P_M][Y,P_M] by repeated
-  ! sparse applications of the finite-order Chebychev filter P_M. The
-  ! expression does not assume that P_M is exactly idempotent.
-  subroutine obc_local_chern_chebychev(spH,rows,ninternal,diagonal)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: rows(:),ninternal
-    real(8),intent(out)                 :: diagonal(:)
-    real(8),allocatable                :: r(:,:)
-    complex(8),allocatable             :: e(:),pe(:),comm_y(:)
-    complex(8),allocatable             :: v(:),pv(:),pxv(:)
-    integer                            :: n,i
-    !
-    n = size(rows)
-    r = TB_build_Rcoord([Nx,Ny],to_home=.false.,ninternal=ninternal)
-    allocate(e(n),pe(n),comm_y(n),v(n),pv(n),pxv(n))
-    e = zero
-    !
-    ! Evaluate diag(P[X,P][Y,P]) without assuming P_M**2=P_M.
-    call start_timer()
-    call start_timer("obc_local_chern_chebychev")
-    do i=1,n
-      e(i) = one
-      call apply_fermi_chebychev(spH,rows,e,pe)
-      ! Y e_i = y_i e_i, so [Y,P] e_i takes only one filter.
-      comm_y = (r(:,2)-r(i,2))*pe
-      call apply_fermi_chebychev(spH,rows,comm_y,pv)
-      v = r(:,1)*comm_y
-      call apply_fermi_chebychev(spH,rows,v,pxv)
-      diagonal(i) = -4d0*pi*aimag(dot_product(pe,r(:,1)*pv-pxv))
-      e(i) = zero
-      call eta(i,n)
-    enddo
-    call stop_timer()
-  end subroutine obc_local_chern_chebychev
-
-
-
-  ! Evaluate the PBC marker diagonal with reciprocal-space phase shifts
-  ! and dual-state dyadics. Each dual action is obtained matrix-free by
-  ! a conjugate-gradient solve in the Chebychev-filtered space.
-  subroutine pbc_local_chern_chebychev(spH,rows,ninternal,diagonal)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: rows(:),ninternal
-    real(8),intent(out)                 :: diagonal(:)
-    real(8)                            :: max_residual
-    complex(8),allocatable             :: phase(:,:),e(:),pe(:)
-    complex(8),allocatable             :: de(:,:),dpe(:,:),w(:)
-    integer                            :: n,i,j,max_iterations
-    !
-    n = size(rows)
-    phase = chern_twist_phases(ninternal)
-    allocate(e(n),pe(n),de(n,2),dpe(n,2),w(n))
-    e = zero
-    max_iterations = 0
-    max_residual = 0d0
-    !
-    ! D_j below is (B_+j - B_-j)/2. Hermiticity of the dual
-    ! dyadics reduces diag([D_1,D_2] P_M) to two inner products.
-    call start_timer("pbc_local_chern_chebychev")
-    do i=1,n
-      e(i) = one
-      call apply_fermi_chebychev(spH,rows,e,pe)
-      do j=1,2
-        call apply_dual_difference(spH,rows,phase(:,j),e,de(:,j),w, &
-          max_iterations,max_residual)
-        call apply_dual_difference(spH,rows,phase(:,j),pe,dpe(:,j),w, &
-          max_iterations,max_residual)
-      enddo
-      diagonal(i) = Nlat/pi2*aimag(dot_product(de(:,1),dpe(:,2)) &
-        -dot_product(de(:,2),dpe(:,1)))
-      e(i) = zero
-      call eta(i,n)
-    enddo
-    call stop_timer()
-    write(*,*) "LCM Chebychev PBC: max CG steps and residual =", &
-      max_iterations,max_residual
-  end subroutine pbc_local_chern_chebychev
-
-
-  ! Apply one PBC dual-state dyadic to V without building the occupied
-  ! basis or projector. The overlap inverse is solved by CG through
-  ! Chebychev projector actions and its true residual is checked.
-  subroutine apply_dual_chebychev(spH,rows,phase,v,w, &
-    max_iterations,max_residual)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: rows(:)
-    complex(8),intent(in)              :: phase(:),v(:)
-    complex(8),intent(out)             :: w(:)
-    integer,intent(inout)               :: max_iterations
-    real(8),intent(inout)               :: max_residual
-    real(8),parameter                  :: tol=1d-10
-    complex(8)                         :: rhs(size(v)),x(size(v))
-    complex(8)                         :: r(size(v)),p(size(v))
-    complex(8)                         :: ap(size(v)),a(size(v))
-    real(8)                            :: rr,rr_new,den,alpha,target,rel
-    integer                            :: iter,limit
-    !
-    ! B = D P_M (A^H A)^(-1) P_M D^H, with
-    ! A = I + P_M (D-I) P_M. This symmetric extension agrees with
-    ! the LAPACK dual dyadic when P_M is an exact projector.
-    call apply_fermi_chebychev(spH,rows,conjg(phase)*v,rhs)
-    rr = real(dot_product(rhs,rhs),8)
-    w = zero
-    if(rr<=tiny(1d0))return
-    !
-    x = zero
-    r = rhs
-    p = r
-    target = rr*tol**2
-    limit = max(50,2*size(v))
-    do iter=1,limit
-      call apply_overlap_chebychev(spH,rows,phase,p,a)
-      call apply_overlap_chebychev(spH,rows,conjg(phase),a,ap)
-      den = real(dot_product(a,a),8)
-      if(.not.(den>tiny(1d0)))exit
-      alpha = rr/den
-      x = x+alpha*p
-      r = r-alpha*ap
-      rr_new = real(dot_product(r,r),8)
-      if(rr_new<=target)exit
-      p = r+(rr_new/rr)*p
-      rr = rr_new
-    enddo
-    !
-    ! Measure the true residual before accepting the dual action.
-    call apply_overlap_chebychev(spH,rows,phase,x,a)
-    call apply_overlap_chebychev(spH,rows,conjg(phase),a,ap)
-    rel = norm2(abs(rhs-ap))/norm2(abs(rhs))
-    if(.not.(rel<=10d0*tol))then
-      write(*,*) "LCM Chebychev PBC: CG steps and residual =", &
-        min(iter,limit),rel
-      error stop "LCM Chebychev PBC: overlap solve failed"
-    endif
-    max_iterations = max(max_iterations,min(iter,limit))
-    max_residual = max(max_residual,rel)
-    call apply_fermi_chebychev(spH,rows,x,w)
-    w = phase*w
-  end subroutine apply_dual_chebychev
-
-
-  ! Apply A = I + P_M(D-I)P_M, the extended PBC overlap operator used
-  ! by the matrix-free dual-state solve. D is supplied as PHASE.
-  subroutine apply_overlap_chebychev(spH,rows,phase,v,w)
-    type(sparse_zmatrix_csr),intent(in) :: spH
-    integer,intent(in)                 :: rows(:)
-    complex(8),intent(in)              :: phase(:),v(:)
-    complex(8),intent(out)             :: w(:)
-    complex(8)                         :: pv(size(v))
-    !
-    call apply_fermi_chebychev(spH,rows,v,pv)
-    call apply_fermi_chebychev(spH,rows,(phase-one)*pv,w)
-    w = v+w
-  end subroutine apply_overlap_chebychev
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-  !####################################################################
-  !              Single Point C and C_\sigma
-  !####################################################################
   !+------------------------------------------------------------------+
   ! Evaluate the Chern number of an explicitly supplied occupied
   ! basis using the single-point approximation. UOCC has shape
   ! [Nlat*Ninternal,Noccupied] and may represent either one conserved
   ! spin sector or the complete occupied space.
   !+------------------------------------------------------------------+
-  function single_point_chern_basis(Uocc,method) result(chern)
+  function single_point_chern_basis_lapack(Uocc,method) result(chern)
     complex(8),dimension(:,:),intent(in)     :: Uocc
     character(len=*),optional,intent(in)     :: method
     real(8)                                  :: chern
@@ -952,23 +471,23 @@ contains
     if(present(method))method_=method
     nrow = size(Uocc,1)
     nocc = size(Uocc,2)
-    if(Nlat<1)error stop "single_point_chern_basis: invalid NLAT"
+    if(Nlat<1)error stop "single_point_chern_basis_lapack: invalid NLAT"
     if(modulo(nrow,Nlat)/=0.or.nocc<1.or.nocc>nrow) &
-      error stop "single_point_chern_basis: invalid UOCC shape"
+      error stop "single_point_chern_basis_lapack: invalid UOCC shape"
     !
     call TB_get_bk(b1,b2)
-    call start_timer("single_point_chern_basis")
-    Ub1 = periodic_gauge(Uocc,b1)
-    Ub2 = periodic_gauge(Uocc,b2)
-    Vb1 = dual_state_basis(Uocc,Ub1)
-    Vb2 = dual_state_basis(Uocc,Ub2)
+    call start_timer("single_point_chern_basis_lapack")
+    Ub1 = periodic_gauge_lapack(Uocc,b1)
+    Ub2 = periodic_gauge_lapack(Uocc,b2)
+    Vb1 = dual_state_basis_lapack(Uocc,Ub1)
+    Vb2 = dual_state_basis_lapack(Uocc,Ub2)
     !
     sum_chern = zero
     if(to_lower(method_)=='s')then
-      Umb1  = periodic_gauge(Uocc,-b1)
-      Umb2  = periodic_gauge(Uocc,-b2)
-      Vmb1  = dual_state_basis(Uocc,Umb1)
-      Vmb2  = dual_state_basis(Uocc,Umb2)
+      Umb1  = periodic_gauge_lapack(Uocc,-b1)
+      Umb2  = periodic_gauge_lapack(Uocc,-b2)
+      Vmb1  = dual_state_basis_lapack(Uocc,Umb1)
+      Vmb2  = dual_state_basis_lapack(Uocc,Umb2)
       do i=1,nocc
         sum_chern = sum_chern + &
           dot_product(Vmb1(:,i)-Vb1(:,i), &
@@ -981,191 +500,77 @@ contains
     endif
     call stop_timer()
     chern = dimag(sum_chern)/pi
-  end function single_point_chern_basis
+  end function single_point_chern_basis_lapack
 
 
-
-
-  !+------------------------------------------------------------------+
-  ! Evaluate the OBC local Chern marker from an explicitly supplied
-  ! occupied basis. NINTERNAL is the number of local components in
-  ! UOCC, e.g. two orbitals for one conserved spin sector.
-  !+------------------------------------------------------------------+
-  subroutine obc_local_chern_marker_basis(Uocc,ninternal,lcm)
-    complex(8),dimension(:,:),intent(in)       :: Uocc
-    integer,intent(in)                         :: ninternal
-    real(8),dimension(:,:),allocatable, &
-      intent(out)                              :: lcm
+  ! Evaluate the symmetric single-point LCM from two distributed
+  ! occupied bases. Delta_j=(V_-j-V_+j)/2 and
+  ! C=Im Tr(Delta_1^H Delta_2)/pi.
+  function single_point_chern_scalapack(grid,uocc,nocc,ninternal) result(chern)
+    type(scalapack_grid),intent(in)       :: grid
+    complex(8),intent(in)                 :: uocc(:,:)
+    integer,intent(in)                    :: nocc,ninternal
+    real(8)                               :: chern
+    complex(8),allocatable                :: delta1(:,:),delta2(:,:)
+    complex(8)                            :: local_sum,global_sum
+    real(8),allocatable                   :: rcoord(:,:)
+    real(8)                               :: b(2,2),angle
+    complex(8),allocatable                :: phase(:,:)
+    integer                               :: n,i,ilat,ix,iy,ierr,local_occ
+    integer                               :: local_rows
+    integer(8)                            :: tick_start,tick_stop,tick_rate
+    integer,external                      :: numroc
     !
-    complex(8),dimension(:,:),allocatable      :: P,Xcomm_P,Ycomm_P
-    real(8),dimension(:,:),allocatable         :: R
-    complex(8),dimension(:,:),allocatable      :: Q2
-    real(8),dimension(:,:,:,:),allocatable     :: Q4
-    integer                                    :: nrow,ix,iy,ilat
-    !
-    nrow = size(Uocc,1)
-    if(ninternal<1.or.nrow/=Nlat*ninternal) &
-      error stop "obc_local_chern_marker_basis: invalid NINTERNAL"
-    if(size(Uocc,2)<1.or.size(Uocc,2)>nrow) &
-      error stop "obc_local_chern_marker_basis: invalid UOCC shape"
-    !
-    call start_timer("obc_local_chern_marker_basis")
-    allocate(P(nrow,nrow),Xcomm_P(nrow,nrow),Ycomm_P(nrow,nrow))
-    P = Uocc.mx.transpose(conjg(Uocc))
-    R = TB_build_Rcoord([Nx,Ny],to_home=.false., &
-      ninternal=ninternal)
-    Xcomm_P = (diag(one*R(:,1)).mx.P) - &
-      (P.mx.diag(one*R(:,1)))
-    Ycomm_P = (diag(one*R(:,2)).mx.P) - &
-      (P.mx.diag(one*R(:,2)))
-    Q2 = -4d0*pi*dimag((P.mx.Xcomm_P).mx.Ycomm_P)
-    Q4 = reshape_rank2_to_rank4(Q2,ninternal,Nlat)
-    !
-    allocate(lcm(Nx,Ny),source=0d0)
-    do ix=1,Nx
-      do iy=1,Ny
-        ilat = ix+(iy-1)*Nx
-        lcm(ix,iy) = trace(Q4(:,:,ilat,ilat))
-      enddo
+    n=Nlat*ninternal
+    local_rows=max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    local_occ=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    if(nocc<1.or.size(uocc,1)/=local_rows.or. &
+      size(uocc,2)/=local_occ) &
+      error stop "single_point_chern_scalapack: invalid occupied basis"
+    if(n/=Nlat*ninternal) &
+      error stop "single_point_chern_scalapack: invalid internal dimension"
+    call system_clock(tick_start,tick_rate)
+    call TB_get_bk(b(:,1),b(:,2))
+    allocate(rcoord(n,2))
+    do i=1,n
+      ilat=(i-1)/ninternal+1
+      ix=modulo(ilat-1,Nx)+1
+      iy=(ilat-1)/Nx+1
+      rcoord(i,:)=[dble(ix)/dble(Nx),dble(iy)/dble(Ny)]
     enddo
-    call stop_timer()
-  end subroutine obc_local_chern_marker_basis
-
-
-
-
-  !+------------------------------------------------------------------+
-  ! Evaluate the PBC local Chern marker from an explicitly supplied
-  ! occupied basis. The overlap inversion is restricted to the actual
-  ! number of occupied states in UOCC.
-  !+------------------------------------------------------------------+
-  subroutine pbc_local_chern_marker_basis(Uocc,ninternal,lcm,method)
-    complex(8),dimension(:,:),intent(in)       :: Uocc
-    integer,intent(in)                         :: ninternal
-    real(8),dimension(:,:),allocatable, &
-      intent(out)                              :: lcm
-    character(len=*),optional,intent(in)       :: method
-    !
-    character(len=1)                           :: method_
-    real(8),dimension(2)                       :: b1,b2
-    complex(8),dimension(:,:),allocatable      :: Ub1,Ub2,Umb1,Umb2
-    complex(8),dimension(:,:),allocatable      :: Vb1,Vb2,Vmb1,Vmb2
-    complex(8),dimension(:,:),allocatable      :: P,Pgs
-    complex(8),dimension(:,:),allocatable      :: Pb1,Pb2,Pmb1,Pmb2
-    complex(8),dimension(:,:),allocatable      :: Chern_Q2
-    real(8),dimension(:,:,:,:),allocatable     :: Chern_Q4
-    integer                                    :: nrow,ix,iy,ilat
-    !
-    method_='s'
-    if(present(method))method_=method
-    nrow = size(Uocc,1)
-    if(ninternal<1.or.nrow/=Nlat*ninternal) &
-      error stop "pbc_local_chern_marker_basis: invalid NINTERNAL"
-    if(size(Uocc,2)<1.or.size(Uocc,2)>nrow) &
-      error stop "pbc_local_chern_marker_basis: invalid UOCC shape"
-    !
-    call TB_get_bk(b1,b2)
-    call start_timer("pbc_local_chern_marker_basis")
-    Ub1 = periodic_gauge(Uocc,b1)
-    Ub2 = periodic_gauge(Uocc,b2)
-    Vb1 = dual_state_basis(Uocc,Ub1)
-    Vb2 = dual_state_basis(Uocc,Ub2)
-    Pgs = Uocc.mx.transpose(conjg(Uocc))
-    Pb1 = Vb1.mx.transpose(conjg(Vb1))
-    Pb2 = Vb2.mx.transpose(conjg(Vb2))
-    P   = (Pb1.mx.Pb2) - (Pb2.mx.Pb1)
-    !
-    if(to_lower(method_)=='s')then
-      Umb1  = periodic_gauge(Uocc,-b1)
-      Umb2  = periodic_gauge(Uocc,-b2)
-      Vmb1  = dual_state_basis(Uocc,Umb1)
-      Vmb2  = dual_state_basis(Uocc,Umb2)
-      Pmb1  = Vmb1.mx.transpose(conjg(Vmb1))
-      Pmb2  = Vmb2.mx.transpose(conjg(Vmb2))
-      ! Symmetric differences require all four commutators.
-      P = ((Pb1.mx.Pb2) - (Pb2.mx.Pb1)) + &
-        ((Pmb1.mx.Pmb2) - (Pmb2.mx.Pmb1)) - &
-        ((Pb1.mx.Pmb2) - (Pmb2.mx.Pb1)) - &
-        ((Pmb1.mx.Pb2) - (Pb2.mx.Pmb1))
-      P = P/4d0
-    endif
-    !
-    Chern_Q2 = dimag(P.mx.Pgs)/pi2*Nlat
-    Chern_Q4 = reshape_rank2_to_rank4(Chern_Q2,ninternal,Nlat)
-    allocate(lcm(Nx,Ny),source=0d0)
-    do ix=1,Nx
-      do iy=1,Ny
-        ilat = ix+(iy-1)*Nx
-        lcm(ix,iy) = trace(Chern_Q4(:,:,ilat,ilat))
-      enddo
+    allocate(phase(n,2))
+    do i=1,n
+      angle=dot_product(rcoord(i,:),b(:,1))
+      phase(i,1)=cmplx(cos(angle),sin(angle),8)
+      angle=dot_product(rcoord(i,:),b(:,2))
+      phase(i,2)=cmplx(cos(angle),sin(angle),8)
     enddo
-    call stop_timer()
-  end subroutine pbc_local_chern_marker_basis
+    call twist_difference_scalapack(grid,uocc,nocc,phase(:,1),delta1)
+    call twist_difference_scalapack(grid,uocc,nocc,phase(:,2),delta2)
+    local_sum=sum(conjg(delta1)*delta2)
+    call MPI_Allreduce(local_sum,global_sum,1,MPI_DOUBLE_COMPLEX, &
+      MPI_SUM,grid%comm,ierr)
+    if(ierr/=MPI_SUCCESS) &
+      error stop "single_point_chern_scalapack: MPI reduction failed"
+    chern=aimag(global_sum)/pi
+    call system_clock(tick_stop)
+    if(grid%rank==0)write(*,'(a,es18.8,a,f12.3)') &
+      "ScaLAPACK single-point Chern:",chern," wall s=", &
+      dble(tick_stop-tick_start)/dble(tick_rate)
+  end function single_point_chern_scalapack
 
 
 
 
-  !+------------------------------------------------------------------+
-  !Evaluate Chern number using single point approximation
-  !Ref. Ceresoli-Resta (2007)
-  !<https://journals.aps.org/prb/abstract/10.1103/PhysRevB.76.012405>
-  !+------------------------------------------------------------------+
-  function single_point_chern(method) result(sp_chern)
-    character(len=*),optional                 :: method
-    real(8)                                   :: sp_chern
-    !
-    character(len=1)                          :: method_
-    real(8),dimension(2)                      :: b1,b2
-    complex(8),dimension(:,:),allocatable     :: Ub1,Ub2,Umb1,Umb2
-    complex(8),dimension(:,:),allocatable     :: Vb1,Vb2,Vmb1,Vmb2
-    complex(8)                                :: sum_chern
-    integer                                   :: i,j
-    !
-    method_='s' ;if(present(method))method_=method
-    !
-    call check_dimension("single_point_chern")
-    call assert_shape(U,[size(U,1),Nlso],"single_point_chern","U")
-    !
-    call TB_get_bk(b1,b2)
-    !
-    call start_timer("single_point_chern")
-    !
-    Ub1 = periodic_gauge(U,b1)
-    Ub2 = periodic_gauge(U,b2)
-    !
-    Vb1 = dual_state(U,Ub1)
-    Vb2 = dual_state(U,Ub2)
-    !
-    sum_chern = zero
-    if(to_lower(method_)=='s')then
-      Umb1 = periodic_gauge(U,-b1)
-      Umb2 = periodic_gauge(U,-b2)
-      Vmb1 = dual_state(U,Umb1)
-      Vmb2 = dual_state(U,Umb2)
-      do i=1,Nocc
-        sum_chern = sum_chern + dot_product((Vmb1(:,i)-Vb1(:,i)),(Vmb2(:,i)-Vb2(:,i)))/4d0
-      enddo
-    else
-      do i=1,Nocc
-        sum_chern = sum_chern + dot_product(Vb1(:,i),Vb2(:,i))
-      enddo
-    end if
-    !
-    call stop_timer()
-    !
-    sp_chern = dimag(sum_chern)/pi
-    !
-  end function single_point_chern
 
 
 
   !+------------------------------------------------------------------+
-  !Evaluate spin Chern number using single point approximation
+  !Evaluate SPIN CHERN NUMBER using single point approximation
   ! Ref. Favata-Marrazzo (2023)
   !<https://iopscience.iop.org/article/10.1088/2516-1075/acba6f/meta>
   !+------------------------------------------------------------------+
-  ! function single_point_spin_chern(U,E,Sz,spin,method,gap) result(sp_chern)
-  function single_point_spin_chern(spin,method) result(sp_chern)
+  function single_point_spin_chern_lapack(spin,method) result(sp_chern)
     integer                                    :: spin
     character(len=*),optional                  :: method
     real(8)                                    :: sp_chern
@@ -1180,34 +585,34 @@ contains
     !
     method_='s' ;if(present(method))method_=method
     !
-    if(spin<1.OR.spin>2)stop "single_point_spin_chern error: spin < 1 OR spin > 2"
-    call check_dimension("single_point_chern")
-    call assert_shape(U,[size(U,1),Nlso],"single_point_chern","U")
+    if(spin<1.OR.spin>2)stop "single_point_spin_chern_lapack error: spin < 1 OR spin > 2"
+    call check_dimension("single_point_chern_lapack")
+    call assert_shape(U,[size(U,1),Nlso],"single_point_chern_lapack","U")
     !
     call TB_get_bk(b1,b2)
     !
-    if(.not.allocated(PSzP))call eigh_PSzP()
-    call projected_spin_sector(spin,a,N)
+    if(.not.allocated(PSzP))call eigh_PSzP_lapack()
+    call projected_spin_sector_lapack(spin,a,N)
     !
-    call start_timer("single_point_spinChern_s"//str(spin))
+    call start_timer("single_point_spin_chern_lapack_s"//str(spin))
     !
     !|q_i0> = sum_m=1,Nocc q_i(m)|u_m0>
     ! q     = U x P_{a'b'} [Nlso,Nocc]
     allocate(Q(Nlso,Nocc))
     Q = (U(:,1:Nocc).mx.PSzP)
     !
-    Qb1 = periodic_gauge(Q,b1)
-    Qb2 = periodic_gauge(Q,b2)
+    Qb1 = periodic_gauge_lapack(Q,b1)
+    Qb2 = periodic_gauge_lapack(Q,b2)
     !
-    Vb1 = dual_state(Q,Qb1,spin)
-    Vb2 = dual_state(Q,Qb2,spin)
+    Vb1 = dual_state_lapack(Q,Qb1,spin)
+    Vb2 = dual_state_lapack(Q,Qb2,spin)
     !
     sum_chern = zero
     if(to_lower(method_)=='s')then
-      Qmb1 = periodic_gauge(Q,-b1)
-      Qmb2 = periodic_gauge(Q,-b2)
-      Vmb1 = dual_state(Q,Qmb1,spin)
-      Vmb2 = dual_state(Q,Qmb2,spin)
+      Qmb1 = periodic_gauge_lapack(Q,-b1)
+      Qmb2 = periodic_gauge_lapack(Q,-b2)
+      Vmb1 = dual_state_lapack(Q,Qmb1,spin)
+      Vmb2 = dual_state_lapack(Q,Qmb2,spin)
       do i=1,N
         sum_chern = sum_chern + &
           dot_product(Vmb1(:,i)-Vb1(:,i), &
@@ -1223,21 +628,142 @@ contains
     !
     sp_chern = dimag(sum_chern)/pi
     !
-  end function single_point_spin_chern
+  end function single_point_spin_chern_lapack
+
+
+  ! Split the distributed occupied space with P Sz P and evaluate both
+  ! spin-resolved single-point Chern numbers. Optional marker maps use
+  ! the same projected bases and are replicated on every MPI rank.
+  function single_point_spin_chern_scalapack(grid,uocc,nocc,marker_up,marker_down) result(chern)
+    type(scalapack_grid),intent(in)              :: grid
+    complex(8),intent(in)                        :: uocc(:,:)
+    integer,intent(in)                           :: nocc
+    real(8),allocatable,optional,intent(out)     :: marker_up(:,:)
+    real(8),allocatable,optional,intent(out)     :: marker_down(:,:)
+    real(8)                                      :: chern(2)
+    complex(8),allocatable                       :: uminus(:,:),uplus(:,:)
+    integer                                      :: nminus,nplus
+    real(8),allocatable                          :: eval(:)
+    logical                                      :: want_map
+    !
+    want_map=present(marker_up).or.present(marker_down)
+    if(want_map.and.(.not.present(marker_up).or..not.present(marker_down))) &
+      error stop "single_point_spin_chern_scalapack: both maps are required"
+    !
+    call projected_spin_basis_scalapack(grid,uocc,nocc,uminus,nminus,uplus,nplus,eval)
+    chern(1)=single_point_chern_scalapack(grid,uplus,nplus,4)
+    chern(2)=single_point_chern_scalapack(grid,uminus,nminus,4)
+    if(want_map)then
+      call single_point_marker_map_scalapack(grid,uplus,nplus,4,marker_up)
+      call single_point_marker_map_scalapack(grid,uminus,nminus,4,marker_down)
+    endif
+    !
+  end function single_point_spin_chern_scalapack
 
 
 
 
 
-  !####################################################################
-  !    Finite System/OBC local/space resolved C and C_\sigma markers
-  !####################################################################
+
+
+
+  !==================================================================
+  ! LOCAL CHERN MARKER INTERFACES
+  !==================================================================
+  ! Return the serial LAPACK local Chern-marker maps with shape [Nx,Ny].
+  ! Implement the dense branch of LCM_SpinChern_marker. It dispatches
+  ! to OBC position commutators or PBC dual states and handles the three
+  ! SPIN_BLOCKS representations internally.
+  subroutine LCM_SpinChern_marker_lapack(marker_up,marker_down)
+    real(8),allocatable,intent(out) :: marker_up(:,:),marker_down(:,:)
+    !
+    if(method/="lapack")error stop "LCM_SpinChern_marker: serial LCM requires LAPACK"
+    select case(spin_blocks)
+     case(1)
+      call setup_occupied_bases_lapack()
+      if(bhz_pbc)then
+        call pbc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
+      else
+        call obc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
+      endif
+      allocate(marker_down,source=-marker_up)
+     case(2)
+      call setup_occupied_bases_lapack()
+      if(bhz_pbc)then
+        call pbc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
+        call pbc_local_chern_marker_basis_lapack(Uocc_down,2,marker_down)
+      else
+        call obc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
+        call obc_local_chern_marker_basis_lapack(Uocc_down,2,marker_down)
+      endif
+     case(0)
+      if(bhz_pbc)then
+        call pbc_local_spin_chern_marker_lapack(spin=2,lcm=marker_up)
+        call pbc_local_spin_chern_marker_lapack(spin=1,lcm=marker_down)
+      else
+        call obc_local_spin_chern_marker_lapack(spin=2,lcm=marker_up)
+        call obc_local_spin_chern_marker_lapack(spin=1,lcm=marker_down)
+      endif
+     case default
+      error stop "LCM_SpinChern_marker: invalid SPIN_BLOCKS"
+    end select
+  end subroutine LCM_SpinChern_marker_lapack
+
+
+
+  ! Build only the distributed marker maps through the common generic.
+  subroutine LCM_SpinChern_marker_scalapack(grid,spHup,spHdown,spHfull,marker_up,marker_down)
+    type(scalapack_grid),intent(in)              :: grid
+    type(sparse_zmatrix_csr),optional,intent(in) :: spHup,spHdown,spHfull
+    real(8),allocatable,intent(out)              :: marker_up(:,:),marker_down(:,:)
+    real(8)                                      :: chern(2)
+    !
+    !Call ScaLapack version:
+    chern=LCM_SpinChern_numbers(grid,spHup,spHdown,spHfull,marker_up,marker_down)
+  end subroutine LCM_SpinChern_marker_scalapack
+
+
+  ! Build a site-resolved marker from a distributed occupied basis.
+  ! PBC uses the row-resolved single-point trace decomposition; OBC
+  ! evaluates the Bianco-Resta projector expression with distributed
+  ! dense products. Only the small site map is reduced across ranks.
+  subroutine single_point_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
+    type(scalapack_grid),intent(in)          :: grid
+    complex(8),intent(in)                    :: uocc(:,:)
+    integer,intent(in)                       :: nocc,ninternal
+    real(8),allocatable,intent(out)          :: marker(:,:)
+    integer                                  :: n,mrow,local_occ
+    integer,external                         :: numroc
+    !
+    n         = Nlat*ninternal
+    mrow      = max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    local_occ = max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    !
+    if(nocc<1.or.size(uocc,1)/=mrow.or.size(uocc,2)/=local_occ) &
+      error stop "single_point_marker_map_scalapack: invalid occupied basis"
+    if(bhz_pbc)then
+      call pbc_local_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
+    else
+      call obc_local_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
+    endif
+  end subroutine single_point_marker_map_scalapack
+
+
+
+
+
+
+  !==================================================================
+  ! OBC LOCAL CHERN MARKERS
+  !==================================================================
+
+
   !+------------------------------------------------------------------+
   !Evaluate the local Chern marker
   !Ref. Bianco-Resta (2011)
   !<https://doi.org/10.1103/PhysRevB.84.241106>
   !+------------------------------------------------------------------+
-  subroutine obc_local_chern_marker(lcm)
+  subroutine obc_local_chern_marker_lapack(lcm)
     real(8),dimension(:,:),allocatable     :: lcm
     !
     complex(8),dimension(:,:),allocatable  :: P,Xcomm_P,Ycomm_P
@@ -1245,14 +771,14 @@ contains
     real(8),dimension(:,:,:,:),allocatable :: Q4
     integer                                :: ix,iy,i,j,ilat,jlat,io,jo
     !
-    call check_dimension("OBC_local_chern_marker")
-    call assert_shape(U,[size(U,1),Nlso],"OBC_local_chern_marker","H")
+    call check_dimension("obc_local_chern_marker_lapack")
+    call assert_shape(U,[size(U,1),Nlso],"obc_local_chern_marker_lapack","H")
     !
     allocate(P(Nlso,Nlso))
     allocate(Xcomm_P(Nlso,Nlso))
     allocate(Ycomm_P(Nlso,Nlso))
     !
-    call start_timer("obc_local_ChernMarker")
+    call start_timer("obc_local_chern_marker_lapack")
     !
     P = ( U(:,1:Nocc).mx.transpose(conjg(U(:,1:Nocc))) )
     !
@@ -1276,7 +802,7 @@ contains
     enddo
     call stop_timer()
     !
-  end subroutine obc_local_chern_marker
+  end subroutine obc_local_chern_marker_lapack
 
 
   !+------------------------------------------------------------------+
@@ -1287,7 +813,7 @@ contains
   !Ref. Amaricci et al (2017)
   !<https://journals.aps.org/prb/abstract/10.1103/PhysRevB.95.205120>
   !+------------------------------------------------------------------+
-  subroutine obc_local_spin_chern_marker(spin,lcm)
+  subroutine obc_local_spin_chern_marker_lapack(spin,lcm)
     integer                                    :: spin
     real(8),dimension(:,:),allocatable         :: lcm
     !
@@ -1299,13 +825,13 @@ contains
     integer                                    :: i,ix,iy,ilat,m,N,a
     if(spin<1.OR.spin>2)stop "OBC_local_spin_chern_marker error: spin < 1 OR spin > 2"
     !
-    call check_dimension("OBC_local_spin_chern_marker")
-    call assert_shape(U,[size(U,1),Nlso],"OBC_local_spin_chern_marker","U")
+    call check_dimension("obc_local_spin_chern_marker_lapack")
+    call assert_shape(U,[size(U,1),Nlso],"obc_local_spin_chern_marker_lapack","U")
     !
-    if(.not.allocated(PSzP))call eigh_PSzP()
-    call projected_spin_sector(spin,a,N)
+    if(.not.allocated(PSzP))call eigh_PSzP_lapack()
+    call projected_spin_sector_lapack(spin,a,N)
     !
-    call start_timer("obc_local_spinChernMarker_s"//str(spin))
+    call start_timer("obc_local_spin_chern_marker_lapack_s"//str(spin))
     !
     allocate(Q(Nlso,Nocc))
     Q = ( U(:,1:Nocc).mx. PSzP )
@@ -1334,21 +860,142 @@ contains
     !
     call stop_timer()
     !
-  end subroutine obc_local_spin_chern_marker
+  end subroutine obc_local_spin_chern_marker_lapack
+
+
+  !+------------------------------------------------------------------+
+  ! Evaluate the OBC local Chern marker from an explicitly supplied
+  ! occupied basis. NINTERNAL is the number of local components in
+  ! UOCC, e.g. two orbitals for one conserved spin sector.
+  !+------------------------------------------------------------------+
+  subroutine obc_local_chern_marker_basis_lapack(Uocc,ninternal,lcm)
+    complex(8),dimension(:,:),intent(in)       :: Uocc
+    integer,intent(in)                         :: ninternal
+    real(8),dimension(:,:),allocatable, &
+      intent(out)                              :: lcm
+    !
+    complex(8),dimension(:,:),allocatable      :: P,Xcomm_P,Ycomm_P
+    real(8),dimension(:,:),allocatable         :: R
+    complex(8),dimension(:,:),allocatable      :: Q2
+    real(8),dimension(:,:,:,:),allocatable     :: Q4
+    integer                                    :: nrow,ix,iy,ilat
+    !
+    nrow = size(Uocc,1)
+    if(ninternal<1.or.nrow/=Nlat*ninternal) &
+      error stop "obc_local_chern_marker_basis_lapack: invalid NINTERNAL"
+    if(size(Uocc,2)<1.or.size(Uocc,2)>nrow) &
+      error stop "obc_local_chern_marker_basis_lapack: invalid UOCC shape"
+    !
+    call start_timer("obc_local_chern_marker_basis_lapack")
+    allocate(P(nrow,nrow),Xcomm_P(nrow,nrow),Ycomm_P(nrow,nrow))
+    P = Uocc.mx.transpose(conjg(Uocc))
+    R = TB_build_Rcoord([Nx,Ny],to_home=.false., &
+      ninternal=ninternal)
+    Xcomm_P = (diag(one*R(:,1)).mx.P) - &
+      (P.mx.diag(one*R(:,1)))
+    Ycomm_P = (diag(one*R(:,2)).mx.P) - &
+      (P.mx.diag(one*R(:,2)))
+    Q2 = -4d0*pi*dimag((P.mx.Xcomm_P).mx.Ycomm_P)
+    Q4 = reshape_rank2_to_rank4(Q2,ninternal,Nlat)
+    !
+    allocate(lcm(Nx,Ny),source=0d0)
+    do ix=1,Nx
+      do iy=1,Ny
+        ilat = ix+(iy-1)*Nx
+        lcm(ix,iy) = trace(Q4(:,:,ilat,ilat))
+      enddo
+    enddo
+    call stop_timer()
+  end subroutine obc_local_chern_marker_basis_lapack
+
+
+  ! Evaluate the OBC Bianco-Resta marker with distributed dense products.
+  subroutine obc_local_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
+    type(scalapack_grid),intent(in)          :: grid
+    complex(8),intent(in)                    :: uocc(:,:)
+    integer,intent(in)                       :: nocc,ninternal
+    real(8),allocatable,intent(out)          :: marker(:,:)
+    complex(8),allocatable                   :: p(:,:),tmp(:,:),result(:,:)
+    real(8),allocatable                      :: local_map(:),global_map(:)
+    integer                                  :: n,mrow,mcol,i,j,gi,gj,ilat
+    integer                                  :: owner,jlocal
+    integer                                  :: ierr,info
+    integer                                  :: descu(9),descp(9)
+    integer,external                         :: numroc,indxl2g
+    external                                 :: descinit,pzgemm
+    !
+    n=Nlat*ninternal
+    mrow=max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    mcol=max(1,numroc(n,grid%block,grid%mycol,0,grid%npcol))
+    !
+    allocate(p(mrow,mcol),tmp(mrow,mcol),result(mrow,mcol))
+    allocate(local_map(Nlat),global_map(Nlat),source=0d0)
+    call descinit(descu,n,nocc,grid%block,grid%block,0,0,grid%context,mrow,info)
+    if(info/=0)error stop "obc_local_marker_map_scalapack: DESCINIT failed for U"
+    !
+    call descinit(descp,n,n,grid%block,grid%block,0,0,grid%context,mrow,info)
+    if(info/=0)error stop "obc_local_marker_map_scalapack: DESCINIT failed for P"
+    !
+    call pzgemm('N','C',n,n,nocc,one,uocc,1,1,descu,uocc,1,1,descu,zero,p,1,1,descp)
+    !
+    ! Form P[X,P], then reuse TMP for [Y,P] and P for the result.
+    do j=1,mcol
+      gj=indxl2g(j,grid%block,grid%mycol,0,grid%npcol)
+      if(gj>n)cycle
+      do i=1,mrow
+        gi=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+        if(gi>n)cycle
+        tmp(i,j)=p(i,j)*(coordinate_scalapack(gi,ninternal,1)- &
+          coordinate_scalapack(gj,ninternal,1))
+      enddo
+    enddo
+    !
+    call pzgemm('N','N',n,n,n,one,p,1,1,descp,tmp,1,1,descp,zero,result,1,1,descp)
+    !
+    do j=1,mcol
+      gj=indxl2g(j,grid%block,grid%mycol,0,grid%npcol)
+      if(gj>n)cycle
+      do i=1,mrow
+        gi=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+        if(gi>n)cycle
+        tmp(i,j)=p(i,j)*(coordinate_scalapack(gi,ninternal,2)- &
+          coordinate_scalapack(gj,ninternal,2))
+      enddo
+    enddo
+    !
+    call pzgemm('N','N',n,n,n,one,result,1,1,descp,tmp,1,1,descp,zero,p,1,1,descp)
+    !
+    do i=1,mrow
+      gi=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+      if(gi>n)cycle
+      owner=global_to_process_scalapack(gi,grid%block,grid%npcol)
+      if(owner/=grid%mycol)cycle
+      jlocal=global_to_local_scalapack(gi,grid%block,grid%mycol,grid%npcol)
+      ilat=(gi-1)/ninternal+1
+      local_map(ilat)=local_map(ilat)-4d0*pi*aimag(p(i,jlocal))
+    enddo
+    !
+    call MPI_Allreduce(local_map,global_map,Nlat,MPI_DOUBLE_PRECISION,MPI_SUM,grid%comm,ierr)
+    if(ierr/=MPI_SUCCESS)error stop "obc_local_marker_map_scalapack: MPI reduction failed"
+    !
+    allocate(marker(Nx,Ny))
+    marker=reshape(global_map,[Nx,Ny])
+    deallocate(local_map,global_map,p,tmp,result)
+    !
+  end subroutine obc_local_marker_map_scalapack
 
 
 
 
-
-  !####################################################################
-  !      Supercell/PBC local/space resolved C and C_\sigma markers
-  !####################################################################
+  !==================================================================
+  ! PBC LOCAL CHERN MARKERS
+  !==================================================================
   !+------------------------------------------------------------------+
   !Evaluate the local spin Chern marker
   !Ref. Bau'-Marrazzo (2024b)
   ! <https://arxiv.org/abs/2404.04598>`
   !+------------------------------------------------------------------+
-  subroutine pbc_local_chern_marker(lcm,method)
+  subroutine pbc_local_chern_marker_lapack(lcm,method)
     real(8),dimension(:,:),allocatable         :: lcm
     character(len=*),optional                  :: method
     !
@@ -1363,17 +1010,17 @@ contains
     !
     method_='s' ;if(present(method))method_=method
     !
-    call check_dimension("PBC_local_chern_marker")
-    call assert_shape(U,[size(U,1),Nlso],"PBC_local_chern_marker","H")
+    call check_dimension("pbc_local_chern_marker_lapack")
+    call assert_shape(U,[size(U,1),Nlso],"pbc_local_chern_marker_lapack","H")
     !
     call TB_get_bk(b1,b2)
     !
-    call start_timer("pbc_local_ChernMarker")
+    call start_timer("pbc_local_chern_marker_lapack")
     !
-    Ub1 = periodic_gauge(U,b1)
-    Ub2 = periodic_gauge(U,b2)
-    Vb1 = dual_state(U,Ub1)
-    Vb2 = dual_state(U,Ub2)
+    Ub1 = periodic_gauge_lapack(U,b1)
+    Ub2 = periodic_gauge_lapack(U,b2)
+    Vb1 = dual_state_lapack(U,Ub1)
+    Vb2 = dual_state_lapack(U,Ub2)
     !
     Pgs = ( U(:,1:Nocc).mx.transpose(conjg(U(:,1:Nocc))) )
     Pb1 = ( Vb1(:,1:Nocc).mx.transpose(conjg(Vb1(:,1:Nocc))) )
@@ -1381,10 +1028,10 @@ contains
     P   = (Pb1.mx.Pb2) - (Pb2.mx.Pb1)
     !
     if(to_lower(method_)=='s')then
-      Umb1 = periodic_gauge(U,-b1)
-      Umb2 = periodic_gauge(U,-b2)
-      Vmb1 = dual_state(U,Umb1)
-      Vmb2 = dual_state(U,Umb2)
+      Umb1 = periodic_gauge_lapack(U,-b1)
+      Umb2 = periodic_gauge_lapack(U,-b2)
+      Vmb1 = dual_state_lapack(U,Umb1)
+      Vmb2 = dual_state_lapack(U,Umb2)
       Pmb1 = ( Vmb1(:,1:Nocc).mx.transpose(conjg(Vmb1(:,1:Nocc))) )
       Pmb2 = ( Vmb2(:,1:Nocc).mx.transpose(conjg(Vmb2(:,1:Nocc))) )
       ! Symmetric differences require all four commutators.
@@ -1411,7 +1058,7 @@ contains
     !
     call stop_timer()
     !
-  end subroutine pbc_local_chern_marker
+  end subroutine pbc_local_chern_marker_lapack
 
 
   !+------------------------------------------------------------------+
@@ -1419,7 +1066,7 @@ contains
   !Ref. Bau'-Marrazzo (2024b)
   ! <https://arxiv.org/abs/2404.04598>`
   !+------------------------------------------------------------------+
-  subroutine pbc_local_spin_chern_marker(spin,lcm,method)
+  subroutine pbc_local_spin_chern_marker_lapack(spin,lcm,method)
     integer                                    :: spin
     real(8),dimension(:,:),allocatable         :: lcm
     character(len=*),optional                  :: method
@@ -1439,17 +1086,17 @@ contains
     !
     if(spin<1.OR.spin>2)stop "PBC_local_spin_chern_marker error: spin < 1 OR spin > 2"
     !
-    call check_dimension("PBC_local_spin_chern_marker")
-    call assert_shape(U,[size(U,1),Nlso],"PBC_local_spin_chern_marker","U")
+    call check_dimension("pbc_local_spin_chern_marker_lapack")
+    call assert_shape(U,[size(U,1),Nlso],"pbc_local_spin_chern_marker_lapack","U")
     !
     !Start Building LCM_+,-
     call TB_get_bk(b1,b2)
     !
-    if(.not.allocated(PSzP))call eigh_PSzP()
-    call projected_spin_sector(spin,a,N)
+    if(.not.allocated(PSzP))call eigh_PSzP_lapack()
+    call projected_spin_sector_lapack(spin,a,N)
     !
     !
-    call start_timer("pbc_local_spinChernMarker_s"//str(spin))
+    call start_timer("pbc_local_spin_chern_marker_lapack_s"//str(spin))
     !
     allocate(Q(Nlso,Nocc))!;Q=zero
     Q = ( U(:,1:Nocc).mx. PSzP )
@@ -1461,19 +1108,19 @@ contains
        transpose(conjg(Q(:,a+1:a+N)))
     end select
     !
-    Ub1 = periodic_gauge(Q,b1)
-    Ub2 = periodic_gauge(Q,b2)
-    Vb1 = dual_state(Q,Ub1,spin)
-    Vb2 = dual_state(Q,Ub2,spin)
+    Ub1 = periodic_gauge_lapack(Q,b1)
+    Ub2 = periodic_gauge_lapack(Q,b2)
+    Vb1 = dual_state_lapack(Q,Ub1,spin)
+    Vb2 = dual_state_lapack(Q,Ub2,spin)
     Pb1 = Vb1(:,1:N).mx.transpose(conjg(Vb1(:,1:N)))
     Pb2 = Vb2(:,1:N).mx.transpose(conjg(Vb2(:,1:N)))
     P   = (Pb1.mx.Pb2) - (Pb2.mx.Pb1)
     !
     if(to_lower(method_)=='s')then
-      Umb1 = periodic_gauge(Q,-b1)
-      Umb2 = periodic_gauge(Q,-b2)
-      Vmb1 = dual_state(Q,Umb1,spin)
-      Vmb2 = dual_state(Q,Umb2,spin)
+      Umb1 = periodic_gauge_lapack(Q,-b1)
+      Umb2 = periodic_gauge_lapack(Q,-b2)
+      Vmb1 = dual_state_lapack(Q,Umb1,spin)
+      Vmb2 = dual_state_lapack(Q,Umb2,spin)
       Pmb1 = (Vmb1(:,1:N).mx.transpose(conjg(Vmb1(:,1:N))) )
       Pmb2 = (Vmb2(:,1:N).mx.transpose(conjg(Vmb2(:,1:N))) )
       ! Symmetric differences require all four commutators.
@@ -1501,7 +1148,157 @@ contains
     !
     call stop_timer()
     !
-  end subroutine pbc_local_spin_chern_marker
+  end subroutine pbc_local_spin_chern_marker_lapack
+
+
+
+
+
+  !+------------------------------------------------------------------+
+  ! Evaluate the PBC local Chern marker from an explicitly supplied
+  ! occupied basis. The overlap inversion is restricted to the actual
+  ! number of occupied states in UOCC.
+  !+------------------------------------------------------------------+
+  subroutine pbc_local_chern_marker_basis_lapack(Uocc,ninternal,lcm,method)
+    complex(8),dimension(:,:),intent(in)       :: Uocc
+    integer,intent(in)                         :: ninternal
+    real(8),dimension(:,:),allocatable, &
+      intent(out)                              :: lcm
+    character(len=*),optional,intent(in)       :: method
+    !
+    character(len=1)                           :: method_
+    real(8),dimension(2)                       :: b1,b2
+    complex(8),dimension(:,:),allocatable      :: Ub1,Ub2,Umb1,Umb2
+    complex(8),dimension(:,:),allocatable      :: Vb1,Vb2,Vmb1,Vmb2
+    complex(8),dimension(:,:),allocatable      :: P,Pgs
+    complex(8),dimension(:,:),allocatable      :: Pb1,Pb2,Pmb1,Pmb2
+    complex(8),dimension(:,:),allocatable      :: Chern_Q2
+    real(8),dimension(:,:,:,:),allocatable     :: Chern_Q4
+    integer                                    :: nrow,ix,iy,ilat
+    !
+    method_='s'
+    if(present(method))method_=method
+    nrow = size(Uocc,1)
+    if(ninternal<1.or.nrow/=Nlat*ninternal) &
+      error stop "pbc_local_chern_marker_basis_lapack: invalid NINTERNAL"
+    if(size(Uocc,2)<1.or.size(Uocc,2)>nrow) &
+      error stop "pbc_local_chern_marker_basis_lapack: invalid UOCC shape"
+    !
+    call TB_get_bk(b1,b2)
+    call start_timer("pbc_local_chern_marker_basis_lapack")
+    Ub1 = periodic_gauge_lapack(Uocc,b1)
+    Ub2 = periodic_gauge_lapack(Uocc,b2)
+    Vb1 = dual_state_basis_lapack(Uocc,Ub1)
+    Vb2 = dual_state_basis_lapack(Uocc,Ub2)
+    Pgs = Uocc.mx.transpose(conjg(Uocc))
+    Pb1 = Vb1.mx.transpose(conjg(Vb1))
+    Pb2 = Vb2.mx.transpose(conjg(Vb2))
+    P   = (Pb1.mx.Pb2) - (Pb2.mx.Pb1)
+    !
+    if(to_lower(method_)=='s')then
+      Umb1  = periodic_gauge_lapack(Uocc,-b1)
+      Umb2  = periodic_gauge_lapack(Uocc,-b2)
+      Vmb1  = dual_state_basis_lapack(Uocc,Umb1)
+      Vmb2  = dual_state_basis_lapack(Uocc,Umb2)
+      Pmb1  = Vmb1.mx.transpose(conjg(Vmb1))
+      Pmb2  = Vmb2.mx.transpose(conjg(Vmb2))
+      ! Symmetric differences require all four commutators.
+      P = ((Pb1.mx.Pb2) - (Pb2.mx.Pb1)) + &
+        ((Pmb1.mx.Pmb2) - (Pmb2.mx.Pmb1)) - &
+        ((Pb1.mx.Pmb2) - (Pmb2.mx.Pb1)) - &
+        ((Pmb1.mx.Pb2) - (Pb2.mx.Pmb1))
+      P = P/4d0
+    endif
+    !
+    Chern_Q2 = dimag(P.mx.Pgs)/pi2*Nlat
+    Chern_Q4 = reshape_rank2_to_rank4(Chern_Q2,ninternal,Nlat)
+    allocate(lcm(Nx,Ny),source=0d0)
+    do ix=1,Nx
+      do iy=1,Ny
+        ilat = ix+(iy-1)*Nx
+        lcm(ix,iy) = trace(Chern_Q4(:,:,ilat,ilat))
+      enddo
+    enddo
+    call stop_timer()
+  end subroutine pbc_local_chern_marker_basis_lapack
+
+
+  ! Evaluate the PBC marker using the same symmetrized dual-state
+  ! projectors as the serial LAPACK implementation. Dense operands stay
+  ! block-cyclic; only the final site map is reduced and replicated.
+  subroutine pbc_local_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
+    type(scalapack_grid),intent(in)          :: grid
+    complex(8),intent(in)                    :: uocc(:,:)
+    integer,intent(in)                       :: nocc,ninternal
+    real(8),allocatable,intent(out)          :: marker(:,:)
+    complex(8),allocatable                   :: v1(:,:),v2(:,:),vm1(:,:),vm2(:,:)
+    complex(8),allocatable                   :: p(:,:),work(:,:),phase(:,:)
+    real(8),allocatable                      :: local_map(:),global_map(:)
+    real(8)                                  :: b(2,2),angle
+    integer                                  :: n,mrow,mcol,local_occ,i,gi,ilat
+    integer                                  :: jlocal,owner,ierr,info
+    integer                                  :: descu(9),descp(9)
+    integer,external                         :: numroc,indxl2g
+    external                                 :: descinit,pzgemm
+    !
+    n=Nlat*ninternal
+    mrow=max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    mcol=max(1,numroc(n,grid%block,grid%mycol,0,grid%npcol))
+    !
+    local_occ=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    allocate(p(mrow,mcol),work(mrow,local_occ))
+    allocate(local_map(Nlat),global_map(Nlat),source=0d0)
+    allocate(phase(n,2),source=zero)
+    call descinit(descu,n,nocc,grid%block,grid%block,0,0,grid%context,mrow,info)
+    if(info/=0)error stop "pbc_local_marker_map_scalapack: DESCINIT failed for U"
+    !
+    call descinit(descp,n,n,grid%block,grid%block,0,0,grid%context,mrow,info)
+    if(info/=0)error stop "pbc_local_marker_map_scalapack: DESCINIT failed for P"
+    !
+    call TB_get_bk(b(:,1),b(:,2))
+    do i=1,n
+      ilat=(i-1)/ninternal+1
+      angle=dot_product([dble(modulo(ilat-1,Nx)+1)/dble(Nx), &
+        dble((ilat-1)/Nx+1)/dble(Ny)],b(:,1))
+      phase(i,1)=cmplx(cos(angle),sin(angle),8)
+      angle=dot_product([dble(modulo(ilat-1,Nx)+1)/dble(Nx), &
+        dble((ilat-1)/Nx+1)/dble(Ny)],b(:,2))
+      phase(i,2)=cmplx(cos(angle),sin(angle),8)
+    enddo
+    call dual_basis_scalapack(grid,uocc,nocc,phase(:,1),v1)
+    call dual_basis_scalapack(grid,uocc,nocc,phase(:,2),v2)
+    call dual_basis_scalapack(grid,uocc,nocc,conjg(phase(:,1)),vm1)
+    call dual_basis_scalapack(grid,uocc,nocc,conjg(phase(:,2)),vm2)
+    !
+    ! Accumulate the symmetrized projector commutator in one matrix.
+    p=zero
+    call add_projector_product_scalapack(grid,n,nocc,v1,v2, one,p)
+    call add_projector_product_scalapack(grid,n,nocc,v2,v1,-one,p)
+    call add_projector_product_scalapack(grid,n,nocc,vm1,vm2, one,p)
+    call add_projector_product_scalapack(grid,n,nocc,vm2,vm1,-one,p)
+    call add_projector_product_scalapack(grid,n,nocc,v1,vm2,-one,p)
+    call add_projector_product_scalapack(grid,n,nocc,vm2,v1, one,p)
+    call add_projector_product_scalapack(grid,n,nocc,vm1,v2,-one,p)
+    call add_projector_product_scalapack(grid,n,nocc,v2,vm1, one,p)
+    p=0.25d0*p
+    !
+    ! Diag(P U U^H) is evaluated from the smaller distributed P U.
+    call pzgemm('N','N',n,nocc,n,one,p,1,1,descp,uocc,1,1,descu,zero,work,1,1,descu)
+    do i=1,mrow
+      gi=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+      if(gi>n)cycle
+      ilat=(gi-1)/ninternal+1
+      local_map(ilat)=local_map(ilat)+ &
+        dble(Nlat)/pi2*aimag(sum(work(i,:)*conjg(uocc(i,:))))
+    enddo
+    call MPI_Allreduce(local_map,global_map,Nlat,MPI_DOUBLE_PRECISION,MPI_SUM,grid%comm,ierr)
+    if(ierr/=MPI_SUCCESS)error stop "pbc_local_marker_map_scalapack: MPI reduction failed"
+    !
+    allocate(marker(Nx,Ny))
+    marker=reshape(global_map,[Nx,Ny])
+    deallocate(v1,v2,vm1,vm2,p,work,phase,local_map,global_map)
+    !
+  end subroutine pbc_local_marker_map_scalapack
 
 
 
@@ -1511,6 +1308,468 @@ contains
 
 
 
+
+
+
+  !==================================================================
+  ! BACKEND AND ALGEBRA AUXILIARIES
+  !==================================================================
+  ! Initialize a BLACS 2D grid over MPI_COMM_WORLD. One MPI launch
+  ! processes one disorder seed; independent seeds are separate jobs.
+  subroutine grid_init_scalapack(grid,block)
+    type(scalapack_grid),intent(out) :: grid
+    integer,optional,intent(in)      :: block
+    integer                           :: ierr,p
+    external                          :: blacs_get,blacs_gridinit
+    external                          :: blacs_gridinfo
+    !
+    grid%comm = MPI_COMM_WORLD
+    call MPI_Comm_rank(grid%comm,grid%rank,ierr)
+    call MPI_Comm_size(grid%comm,grid%nproc,ierr)
+    grid%block = 64
+    if(present(block))grid%block=block
+    if(grid%block<1)error stop "grid_init_scalapack: BLOCK must be positive"
+    !
+    ! Choose a rectangular grid with factors as close as possible.
+    p = int(sqrt(dble(grid%nproc)))
+    do while(modulo(grid%nproc,p)/=0)
+      p = p-1
+    enddo
+    grid%nprow = p
+    grid%npcol = grid%nproc/p
+    !
+    call blacs_get(-1,0,grid%context)
+    call blacs_gridinit(grid%context,'R',grid%nprow,grid%npcol)
+    call blacs_gridinfo(grid%context,grid%nprow,grid%npcol, &
+      grid%myrow,grid%mycol)
+    if(grid%myrow<0.or.grid%mycol<0) &
+      error stop "grid_init_scalapack: process is outside BLACS grid"
+    grid%active=.true.
+    if(grid%rank==0)write(*,'(a,i0,a,i0,a,i0)') &
+      "ScaLAPACK process grid: ",grid%nprow," x ",grid%npcol, &
+      " block=",grid%block
+  end subroutine grid_init_scalapack
+
+
+  ! Release the BLACS grid. MPI remains owned by the caller.
+  subroutine grid_free_scalapack(grid)
+    type(scalapack_grid),intent(inout) :: grid
+    external                           :: blacs_gridexit
+    !
+    if(grid%active)call blacs_gridexit(grid%context)
+    grid%active=.false.
+    grid%context=-1
+  end subroutine grid_free_scalapack
+
+
+  ! Solve for all eigenvectors below MU and retain only their occupied
+  ! columns in a compact distributed matrix.
+  subroutine occupied_basis_scalapack(grid,spH,uocc,nocc)
+    type(scalapack_grid),intent(in)       :: grid
+    type(sparse_zmatrix_csr),intent(in)   :: spH
+    complex(8),allocatable,intent(out)    :: uocc(:,:)
+    integer,intent(out)                   :: nocc
+    complex(8),allocatable                :: hloc(:,:),zloc(:,:)
+    real(8),allocatable                   :: eval(:)
+    integer                               :: n,mrow,mcol,ucol,j,jglobal
+    integer                               :: desch(9),descz(9)
+    integer                               :: info,nfound
+    integer(8)                            :: tick_start,tick_stop,tick_rate
+    integer,external                      :: numroc,indxl2g
+    external                              :: descinit
+    !
+    n=spH%Nrow
+    if(n<2.or.spH%Ncol/=n.or..not.spH%status) &
+      error stop "occupied_basis_scalapack: SPH must be a nonempty square CSR matrix"
+    mrow=max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    mcol=max(1,numroc(n,grid%block,grid%mycol,0,grid%npcol))
+    allocate(hloc(mrow,mcol),zloc(mrow,mcol),eval(n))
+    call descinit(desch,n,n,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "occupied_basis_scalapack: DESCINIT failed for H"
+    call descinit(descz,n,n,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "occupied_basis_scalapack: DESCINIT failed for Z"
+    call csr_to_local_dense_scalapack(grid,spH,hloc)
+    call system_clock(tick_start,tick_rate)
+    call hermitian_eigensystem_scalapack(grid,n,hloc,desch,zloc,descz,eval, &
+      nfound,occupied_only=.true.)
+    call system_clock(tick_stop)
+    nocc=nfound
+    if(nocc<1.or.nocc>=n) &
+      error stop "occupied_basis_scalapack: empty or complete occupied sector"
+    !
+    ucol=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    allocate(uocc(mrow,ucol),source=zero)
+    do j=1,ucol
+      jglobal=indxl2g(j,grid%block,grid%mycol,0,grid%npcol)
+      if(jglobal>nocc)cycle
+      uocc(:,j)=zloc(:,j)
+    enddo
+    if(grid%rank==0)write(*,'(a,i0,a,i0,a,f12.3)') &
+      "ScaLAPACK H solve: N=",n," Nocc=",nocc," wall s=", &
+      dble(tick_stop-tick_start)/dble(tick_rate)
+    deallocate(hloc,zloc,eval)
+  end subroutine occupied_basis_scalapack
+
+
+  ! Build a dense matrix directly in its local block-cyclic storage.
+  subroutine csr_to_local_dense_scalapack(grid,spH,aloc)
+    type(scalapack_grid),intent(in)       :: grid
+    type(sparse_zmatrix_csr),intent(in)   :: spH
+    complex(8),intent(out)                :: aloc(:,:)
+    integer                               :: i,j,k,ri,cj,li,lj
+    !
+    aloc=zero
+    do i=1,spH%Nrow
+      ri=global_to_process_scalapack(i,grid%block,grid%nprow)
+      if(ri/=grid%myrow)cycle
+      li=global_to_local_scalapack(i,grid%block,grid%myrow,grid%nprow)
+      do k=1,spH%row(i)%Size
+        j=spH%row(i)%cols(k)
+        cj=global_to_process_scalapack(j,grid%block,grid%npcol)
+        if(cj/=grid%mycol)cycle
+        lj=global_to_local_scalapack(j,grid%block,grid%mycol,grid%npcol)
+        aloc(li,lj)=spH%row(i)%vals(k)
+      enddo
+    enddo
+  end subroutine csr_to_local_dense_scalapack
+
+
+  ! Hermitian ScaLAPACK eigensolver. The input is destroyed;
+  ! eigenvectors remain distributed and eigenvalues are replicated.
+  subroutine hermitian_eigensystem_scalapack(grid,n,aloc,desca,zloc,descz, &
+    eval,nfound,occupied_only)
+    type(scalapack_grid),intent(in)       :: grid
+    integer,intent(in)                    :: n,desca(9),descz(9)
+    complex(8),intent(inout)               :: aloc(:,:)
+    complex(8),intent(out)                 :: zloc(:,:)
+    real(8),intent(out)                   :: eval(:)
+    integer,intent(out)                   :: nfound
+    logical,optional,intent(in)           :: occupied_only
+    complex(8),allocatable                :: work(:)
+    real(8),allocatable                   :: rwork(:)
+    integer,allocatable                   :: iwork(:)
+    complex(8)                            :: work_query(1)
+    real(8)                               :: rwork_query(1)
+    integer                               :: iwork_query(1),lw,lrw,liw
+    integer                               :: m,nz,info
+    logical                               :: occupied
+    character(len=1)                      :: range
+    real(8)                               :: vl,vu
+    external                              :: pzheevr
+    !
+    zloc=zero
+    occupied=.false.
+    if(present(occupied_only))occupied=occupied_only
+    range='A'
+    vl=0d0
+    vu=0d0
+    if(occupied)then
+      range='V'
+      vl=-huge(1d0)
+      vu=nearest(mu-scalapack_mu_tol,-1d0)
+    endif
+    call pzheevr('V',range,'L',n,aloc,1,1,desca, &
+      vl,vu,1,n,m,nz,eval,zloc,1,1,descz, &
+      work_query,-1,rwork_query,-1,iwork_query,-1,info)
+    if(info/=0)error stop "hermitian_eigensystem_scalapack: workspace query failed"
+    lw=max(1,int(real(work_query(1),8)))
+    lrw=max(1,int(rwork_query(1)))
+    liw=max(1,iwork_query(1))
+    allocate(work(lw),rwork(lrw),iwork(liw))
+    call pzheevr('V',range,'L',n,aloc,1,1,desca, &
+      vl,vu,1,n,m,nz,eval,zloc,1,1,descz, &
+      work,lw,rwork,lrw,iwork,liw,info)
+    nfound=m
+    if(info/=0.or.m<0.or.m>n.or.nz<m) &
+      error stop "hermitian_eigensystem_scalapack: PZHEEVR failed"
+    if(.not.occupied.and.(m/=n.or.nz/=n)) &
+      error stop "hermitian_eigensystem_scalapack: incomplete full spectrum"
+  end subroutine hermitian_eigensystem_scalapack
+
+
+  ! Build one distributed dual basis for a gauge phase.
+  subroutine dual_basis_scalapack(grid,uocc,nocc,phase,dual)
+    type(scalapack_grid),intent(in)          :: grid
+    complex(8),intent(in)                    :: uocc(:,:),phase(:)
+    integer,intent(in)                       :: nocc
+    complex(8),allocatable,intent(out)       :: dual(:,:)
+    complex(8),allocatable                   :: rotated(:,:),overlap(:,:)
+    complex(8),allocatable                   :: work(:)
+    integer,allocatable                      :: ipiv(:),iwork(:)
+    complex(8)                               :: work_query(1)
+    integer                                  :: n,mrow,mcol,srow,scol,i,gi
+    integer                                  :: descu(9),descs(9),info,lw,liw
+    integer                                  :: iwork_query(1)
+    integer,external                         :: numroc,indxl2g
+    external                                 :: descinit,pzgemm,pzgetrf,pzgetri
+    !
+    n=size(phase)
+    mrow=max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    mcol=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    srow=max(1,numroc(nocc,grid%block,grid%myrow,0,grid%nprow))
+    scol=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    allocate(rotated(mrow,mcol),source=zero)
+    allocate(overlap(srow,scol),ipiv(max(1,srow+grid%block)))
+    allocate(dual(mrow,mcol),source=zero)
+    call descinit(descu,n,nocc,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "dual_basis_scalapack: DESCINIT failed for U"
+    call descinit(descs,nocc,nocc,grid%block,grid%block,0,0, &
+      grid%context,srow,info)
+    if(info/=0)error stop "dual_basis_scalapack: DESCINIT failed for S"
+    do i=1,mrow
+      gi=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+      if(gi<=n)rotated(i,:)=phase(gi)*uocc(i,:)
+    enddo
+    call pzgemm('C','N',nocc,nocc,n,one,uocc,1,1,descu, &
+      rotated,1,1,descu,zero,overlap,1,1,descs)
+    call pzgetrf(nocc,nocc,overlap,1,1,descs,ipiv,info)
+    if(info/=0)error stop "dual_basis_scalapack: PZGETRF failed"
+    call pzgetri(nocc,overlap,1,1,descs,ipiv,work_query,-1, &
+      iwork_query,-1,info)
+    if(info/=0)error stop "dual_basis_scalapack: PZGETRI workspace query failed"
+    lw=max(1,int(real(work_query(1),8)))
+    liw=max(1,iwork_query(1))
+    allocate(work(lw),iwork(liw))
+    call pzgetri(nocc,overlap,1,1,descs,ipiv,work,lw,iwork,liw,info)
+    if(info/=0)error stop "dual_basis_scalapack: PZGETRI failed"
+    call pzgemm('N','N',n,nocc,nocc,one,rotated,1,1,descu, &
+      overlap,1,1,descs,zero,dual,1,1,descu)
+    deallocate(rotated,overlap,ipiv,work,iwork)
+  end subroutine dual_basis_scalapack
+
+
+  ! Add ALPHA * (V1 V1^H) (V2 V2^H) to the distributed matrix P.
+  subroutine add_projector_product_scalapack(grid,n,nocc,v1,v2,alpha,p)
+    type(scalapack_grid),intent(in)          :: grid
+    integer,intent(in)                       :: n,nocc
+    complex(8),intent(in)                    :: v1(:,:),v2(:,:),alpha
+    complex(8),intent(inout)                 :: p(:,:)
+    complex(8),allocatable                   :: overlap(:,:),tmp(:,:)
+    integer                                  :: mrow,local_occ,srow,scol,info
+    integer                                  :: descv(9),descs(9),descp(9)
+    integer,external                         :: numroc
+    external                                 :: descinit,pzgemm
+    !
+    mrow=max(1,numroc(n,grid%block,grid%myrow,0,grid%nprow))
+    local_occ=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    srow=max(1,numroc(nocc,grid%block,grid%myrow,0,grid%nprow))
+    scol=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    allocate(overlap(srow,scol),tmp(mrow,local_occ))
+    call descinit(descv,n,nocc,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "add_projector_product_scalapack: DESCINIT failed for V"
+    call descinit(descs,nocc,nocc,grid%block,grid%block,0,0, &
+      grid%context,srow,info)
+    if(info/=0)error stop "add_projector_product_scalapack: DESCINIT failed for overlap"
+    call descinit(descp,n,n,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "add_projector_product_scalapack: DESCINIT failed for P"
+    call pzgemm('C','N',nocc,nocc,n,one,v1,1,1,descv, &
+      v2,1,1,descv,zero,overlap,1,1,descs)
+    call pzgemm('N','N',n,nocc,nocc,one,v1,1,1,descv, &
+      overlap,1,1,descs,zero,tmp,1,1,descv)
+    call pzgemm('N','C',n,n,nocc,alpha,tmp,1,1,descv, &
+      v2,1,1,descv,one,p,1,1,descp)
+    deallocate(overlap,tmp)
+  end subroutine add_projector_product_scalapack
+
+
+  ! Return one Cartesian coordinate_scalapack for a site-major internal basis.
+  function coordinate_scalapack(index,ninternal,axis) result(value)
+    integer,intent(in) :: index,ninternal,axis
+    real(8)            :: value
+    integer            :: site
+    !
+    site=(index-1)/ninternal
+    select case(axis)
+     case(1)
+      value=dble(modulo(site,Nx))
+     case(2)
+      value=dble(site/Nx)
+     case default
+      error stop "coordinate_scalapack: AXIS must be 1 or 2"
+    end select
+  end function coordinate_scalapack
+
+
+  ! Map a global matrix index to its zero-based process coordinate_scalapack.
+  function global_to_process_scalapack(index,block,nproc) result(iproc)
+    integer,intent(in) :: index,block,nproc
+    integer            :: iproc
+    !
+    if(index<1.or.block<1.or.nproc<1) &
+      error stop "global_to_process_scalapack: invalid mapping argument"
+    iproc=modulo((index-1)/block,nproc)
+  end function global_to_process_scalapack
+
+
+  ! Map a global matrix index to its one-based local index on IPROC.
+  function global_to_local_scalapack(index,block,iproc,nproc) result(ilocal)
+    integer,intent(in) :: index,block,iproc,nproc
+    integer            :: ilocal,global_block
+    !
+    if(index<1.or.block<1.or.nproc<1.or.iproc<0.or.iproc>=nproc) &
+      error stop "global_to_local_scalapack: invalid mapping argument"
+    global_block=(index-1)/block
+    ilocal=(global_block/nproc)*block+modulo(index-1,block)+1
+  end function global_to_local_scalapack
+
+
+  ! Diagonalize the occupied-space spin operator and form the two
+  ! projected spin-sector bases in distributed storage.
+  subroutine projected_spin_basis_scalapack(grid,uocc,nocc,uminus,nminus, &
+    uplus,nplus,eval)
+    type(scalapack_grid),intent(in)       :: grid
+    complex(8),intent(in)                 :: uocc(:,:)
+    integer,intent(in)                    :: nocc
+    complex(8),allocatable,intent(out)    :: uminus(:,:),uplus(:,:)
+    integer,intent(out)                   :: nminus,nplus
+    real(8),allocatable,intent(out)       :: eval(:)
+    complex(8),allocatable                :: sz_u(:,:),ps(:,:),q(:,:)
+    integer                               :: n,mrow,mcol,qrow,qcol,descu(9)
+    integer                               :: descszu(9),descps(9),descq(9)
+    integer                               :: info,i,jglobal,minusloc,plusloc
+    integer                               :: spin_nfound
+    integer(8)                            :: tick_start,tick_stop,tick_rate
+    integer,external                      :: numroc,indxl2g
+    external                              :: descinit,pzgemm
+    !
+    n=4*Nlat
+    mrow=size(uocc,1)
+    mcol=size(uocc,2)
+    call descinit(descu,n,nocc,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "projected_spin_basis_scalapack: DESCINIT failed for U"
+    allocate(sz_u(mrow,mcol),source=uocc)
+    do i=1,mrow
+      jglobal=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+      if(jglobal>n)cycle
+      if(modulo(jglobal-1,4)>=2)sz_u(i,:)=-sz_u(i,:)
+    enddo
+    allocate(ps(max(1,numroc(nocc,grid%block,grid%myrow,0,grid%nprow)), &
+      max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))))
+    call descinit(descps,nocc,nocc,grid%block,grid%block,0,0, &
+      grid%context,size(ps,1),info)
+    if(info/=0)error stop "projected_spin_basis_scalapack: DESCINIT failed for PSzP"
+    call pzgemm('C','N',nocc,nocc,n,one,uocc,1,1,descu, &
+      sz_u,1,1,descu,zero,ps,1,1,descps)
+    !
+    qrow=max(1,numroc(nocc,grid%block,grid%myrow,0,grid%nprow))
+    qcol=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    allocate(q(qrow,qcol),eval(nocc))
+    call descinit(descq,nocc,nocc,grid%block,grid%block,0,0, &
+      grid%context,qrow,info)
+    if(info/=0)error stop "projected_spin_basis_scalapack: DESCINIT failed for Q"
+    call system_clock(tick_start,tick_rate)
+    call hermitian_eigensystem_scalapack(grid,nocc,ps,descps,q,descq,eval, &
+      spin_nfound)
+    call system_clock(tick_stop)
+    if(spin_nfound/=nocc) &
+      error stop "projected_spin_basis_scalapack: incomplete spin spectrum"
+    if(grid%rank==0)write(*,'(a,i0,a,f12.3)') &
+      "ScaLAPACK PSzP solve: Nocc=",nocc," wall s=", &
+      dble(tick_stop-tick_start)/dble(tick_rate)
+    nminus=count(eval< -scalapack_spin_tol)
+    nplus=count(eval>  scalapack_spin_tol)
+    if(nminus+nplus/=nocc) &
+      error stop "projected_spin_basis_scalapack: projected spin gap is closed"
+    if(nminus<1.or.nplus<1) &
+      error stop "projected_spin_basis_scalapack: empty projected spin sector"
+    !
+    minusloc=max(1,numroc(nminus,grid%block,grid%mycol,0,grid%npcol))
+    plusloc=max(1,numroc(nplus,grid%block,grid%mycol,0,grid%npcol))
+    allocate(uminus(mrow,minusloc),source=zero)
+    allocate(uplus(mrow,plusloc),source=zero)
+    call descinit(descszu,n,nminus,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "projected_spin_basis_scalapack: DESCINIT failed for U-"
+    call pzgemm('N','N',n,nminus,nocc,one,uocc,1,1,descu, &
+      q,1,1,descq,zero,uminus,1,1,descszu)
+    call descinit(descszu,n,nplus,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "projected_spin_basis_scalapack: DESCINIT failed for U+"
+    call pzgemm('N','N',n,nplus,nocc,one,uocc,1,1,descu, &
+      q,1,nminus+1,descq,zero,uplus,1,1,descszu)
+  end subroutine projected_spin_basis_scalapack
+
+
+  ! Form one symmetric difference of dual-state bases. The negative
+  ! twist reuses S_+^{-H}; only one overlap factorization is required.
+  subroutine twist_difference_scalapack(grid,uocc,nocc,phase,delta)
+    type(scalapack_grid),intent(in)       :: grid
+    complex(8),intent(in)                 :: uocc(:,:),phase(:)
+    integer,intent(in)                    :: nocc
+    complex(8),allocatable,intent(out)    :: delta(:,:)
+    complex(8),allocatable                :: dup(:,:),vplus(:,:)
+    complex(8),allocatable                :: overlap(:,:)
+    integer                               :: n,mrow,mcol,srow,scol
+    integer                               :: descu(9),descov(9),info
+    integer                               :: i,jglobal
+    integer,external                      :: numroc,indxl2g
+    external                              :: descinit
+    integer,allocatable                   :: ipiv(:)
+    complex(8),allocatable                :: work(:)
+    integer,allocatable                   :: iwork(:)
+    complex(8)                            :: work_query(1)
+    integer                               :: iwork_query(1),lw,liw
+    integer(8)                            :: tick_start,tick_stop,tick_rate
+    external                              :: pzgemm,pzgetrf,pzgetri
+    !
+    n=size(phase)
+    mrow=size(uocc,1)
+    mcol=size(uocc,2)
+    allocate(dup(mrow,mcol),source=zero)
+    allocate(vplus(mrow,mcol),source=zero)
+    allocate(delta(mrow,mcol),source=zero)
+    do i=1,mrow
+      jglobal=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+      if(jglobal>n)cycle
+      dup(i,:)=phase(jglobal)*uocc(i,:)
+    enddo
+    call descinit(descu,n,nocc,grid%block,grid%block,0,0, &
+      grid%context,mrow,info)
+    if(info/=0)error stop "twist_difference_scalapack: DESCINIT failed for U"
+    srow=max(1,numroc(nocc,grid%block,grid%myrow,0,grid%nprow))
+    scol=max(1,numroc(nocc,grid%block,grid%mycol,0,grid%npcol))
+    allocate(overlap(srow,scol))
+    call descinit(descov,nocc,nocc,grid%block,grid%block,0,0, &
+      grid%context,srow,info)
+    if(info/=0)error stop "twist_difference_scalapack: DESCINIT failed for S"
+    !
+    call pzgemm('C','N',nocc,nocc,n,one,uocc,1,1,descu, &
+      dup,1,1,descu,zero,overlap,1,1,descov)
+    allocate(ipiv(max(1,srow+grid%block)))
+    call system_clock(tick_start,tick_rate)
+    call pzgetrf(nocc,nocc,overlap,1,1,descov,ipiv,info)
+    if(info/=0)error stop "twist_difference_scalapack: PZGETRF failed"
+    call pzgetri(nocc,overlap,1,1,descov,ipiv,work_query,-1, &
+      iwork_query,-1,info)
+    if(info/=0)error stop "twist_difference_scalapack: PZGETRI query failed"
+    lw=max(1,int(real(work_query(1),8)))
+    liw=max(1,iwork_query(1))
+    allocate(work(lw),iwork(liw))
+    call pzgetri(nocc,overlap,1,1,descov,ipiv,work,lw, &
+      iwork,liw,info)
+    if(info/=0)error stop "twist_difference_scalapack: PZGETRI failed"
+    call system_clock(tick_stop)
+    if(grid%rank==0)write(*,'(a,i0,a,f12.3)') &
+      "ScaLAPACK overlap inverse: Nocc=",nocc," wall s=", &
+      dble(tick_stop-tick_start)/dble(tick_rate)
+    !
+    call pzgemm('N','N',n,nocc,nocc,one,dup,1,1,descu, &
+      overlap,1,1,descov,zero,vplus,1,1,descu)
+    do i=1,mrow
+      jglobal=indxl2g(i,grid%block,grid%myrow,0,grid%nprow)
+      if(jglobal>n)cycle
+      dup(i,:)=conjg(phase(jglobal))*uocc(i,:)
+    enddo
+    call pzgemm('N','C',n,nocc,nocc,one,dup,1,1,descu, &
+      overlap,1,1,descov,zero,delta,1,1,descu)
+    delta=0.5d0*(delta-vplus)
+  end subroutine twist_difference_scalapack
 
 
   !##################################################################
@@ -1521,7 +1780,7 @@ contains
   !using Bloch eigenstates (U) and reciprocal basis states b
   !(b can be any k-point indeed)
   !------------------------------------------------------------------
-  function Periodic_Gauge(U,b) result(Ub)
+  function periodic_gauge_lapack(U,b) result(Ub)
     complex(8),dimension(:,:),intent(in)  :: U
     real(8),dimension(2),intent(in)       :: b
     complex(8),dimension(:,:),allocatable :: Ub
@@ -1533,7 +1792,7 @@ contains
     nrow = size(U,1)
     N    = size(U,2)
     if(Nlat<1.or.modulo(nrow,Nlat)/=0) &
-      error stop "Periodic_Gauge: invalid U row count"
+      error stop "periodic_gauge_lapack: invalid U row count"
     ninternal = nrow/Nlat
     !
     !Build the position array:
@@ -1545,16 +1804,14 @@ contains
     if(allocated(Ub))deallocate(Ub)
     allocate(Ub(nrow,N));Ub=zero
     forall(j=1:N)Ub(:,j) = Varg(:)*U(:,j)
-  end function Periodic_Gauge
-
-
+  end function periodic_gauge_lapack
 
 
   !------------------------------------------------------------------
   ! Build dual states for all columns of an explicitly supplied
   ! occupied basis. U and Ub have shape [Nrow,Noccupied].
   !------------------------------------------------------------------
-  function Dual_State_Basis(U,Ub) result(Vb)
+  function dual_state_basis_lapack(U,Ub) result(Vb)
     complex(8),dimension(:,:),intent(in)  :: U
     complex(8),dimension(:,:),intent(in)  :: Ub
     complex(8),dimension(:,:),allocatable :: Vb
@@ -1564,16 +1821,15 @@ contains
     nrow = size(U,1)
     nocc = size(U,2)
     if(any(shape(Ub)/=[nrow,nocc])) &
-      error stop "Dual_State_Basis: U and UB shapes differ"
+      error stop "dual_state_basis_lapack: U and UB shapes differ"
     if(nocc<1.or.nocc>nrow) &
-      error stop "Dual_State_Basis: invalid occupied basis"
+      error stop "dual_state_basis_lapack: invalid occupied basis"
     allocate(S(nocc,nocc))
     S = transpose(conjg(U)).mx.Ub
     call inv(S)
     allocate(Vb(nrow,nocc))
     Vb = Ub.mx.S
-  end function Dual_State_Basis
-
+  end function dual_state_basis_lapack
 
 
   !------------------------------------------------------------------
@@ -1585,7 +1841,7 @@ contains
   !
   ! S_mn = <u_m0|u_nb> = <u_m0|e^{-ib.R}|u_n0>
   !------------------------------------------------------------------
-  function Dual_State(U,Ub,spin) result(Vb)
+  function dual_state_lapack(U,Ub,spin) result(Vb)
     complex(8),dimension(:,:)             :: U
     complex(8),dimension(:,:)             :: Ub
     integer,optional                      :: spin
@@ -1595,11 +1851,11 @@ contains
     integer                               :: N,a
     !
     spin_ = 0;if(present(spin))spin_=spin
-    if(spin_<0.OR.spin_>2)stop "dual_state error: spin < 0 OR spin > 2"
+    if(spin_<0.OR.spin_>2)stop "dual_state_lapack error: spin < 0 OR spin > 2"
     !
     N = Nocc
     a = 0
-    if(spin_>0)call projected_spin_sector(spin_,a,N)
+    if(spin_>0)call projected_spin_sector_lapack(spin_,a,N)
     !
     allocate(S(N,N));S=zero
     S = ( transpose(conjg(U(:,a+1:a+N))).mx. Ub(:,a+1:a+N) )
@@ -1610,9 +1866,7 @@ contains
     allocate(Vb(Nlso,N))
     Vb = ( Ub(:,a+1:a+N).mx.S)
     !
-  end function Dual_State
-
-
+  end function dual_state_lapack
 
 
   !------------------------------------------------------------------
@@ -1621,21 +1875,21 @@ contains
   ! negative sector and SPIN=2 is the positive sector. The ranks need
   ! not be equal when time-reversal symmetry is broken.
   !------------------------------------------------------------------
-  subroutine projected_spin_sector(spin,offset,nsector)
+  subroutine projected_spin_sector_lapack(spin,offset,nsector)
     integer,intent(in)  :: spin
     integer,intent(out) :: offset,nsector
     real(8),parameter   :: spin_tol=1d-10
     integer             :: nminus,nplus,nzero
     !
     if(spin<1.or.spin>2) &
-      error stop "projected_spin_sector: SPIN must be 1 or 2"
+      error stop "projected_spin_sector_lapack: SPIN must be 1 or 2"
     if(.not.allocated(Epsp).or.size(Epsp)/=Nocc) &
-      error stop "projected_spin_sector: EPSP is unavailable"
+      error stop "projected_spin_sector_lapack: EPSP is unavailable"
     nminus = count(Epsp < -spin_tol)
     nplus  = count(Epsp >  spin_tol)
     nzero  = Nocc-nminus-nplus
     if(nzero>0) &
-      error stop "projected_spin_sector: projected spin gap is closed"
+      error stop "projected_spin_sector_lapack: projected spin gap is closed"
     select case(spin)
      case(1)
       offset  = 0
@@ -1645,10 +1899,8 @@ contains
       nsector = nplus
     end select
     if(nsector<1) &
-      error stop "projected_spin_sector: empty spin sector"
-  end subroutine projected_spin_sector
-
-
+      error stop "projected_spin_sector_lapack: empty spin sector"
+  end subroutine projected_spin_sector_lapack
 
 
   !------------------------------------------------------------------
@@ -1657,7 +1909,7 @@ contains
   ! where P = \sum_occ|gs><gs| is the projection onto occupied states
   ! PSzP_{a'b'}  = [U^+]_{a'a} Sz_{ab} U_{b,b'}
   !------------------------------------------------------------------
-  subroutine eigh_PSzP()
+  subroutine eigh_PSzP_lapack()
     if(allocated(PSzP))deallocate(PSzP)
     if(allocated(Epsp))deallocate(Epsp)
     allocate(PSzP(Nocc,Nocc))
@@ -1665,29 +1917,24 @@ contains
     PSzP = conjg(transpose(U(:,1:Nocc))).mx. (Sz.mx.U(:,1:Nocc))
     call eigh(PSzP,Epsp)
     call save_array("Epszp.dat",Epsp)
-    call check_Pgap("eigh_PSzP")
+    call check_Pgap("eigh_PSzP_lapack")
     !
-  end subroutine eigh_PSzP
+  end subroutine eigh_PSzP_lapack
+
   !
   ! Return the matrix representation Uocc^H Sz Uocc without
   ! diagonalizing it. This helper does not change the global PSzP
   ! state.
-  function PSzP_Matrix() result(PSzP)
+  function PSzP_Matrix_lapack() result(PSzP)
     complex(8),dimension(:,:),allocatable :: PSzP
     PSzP = ( conjg(transpose(U(:,1:Nocc))).mx. (Sz.mx.U(:,1:Nocc)) )
-  end function PSzP_Matrix
-
-
-
-
-
-
+  end function PSzP_Matrix_lapack
 
 
   !------------------------------------------------------------------
   ! Get the chemical potential: unused. Can be implemented using fzero
   !------------------------------------------------------------------
-  function chemical_potential(e,beta,nocc) result(mu)
+  function chemical_potential_lapack(e,beta,nocc) result(mu)
     real(8),dimension(:) :: e
     real(8)              :: beta
     integer              :: nocc
@@ -1709,41 +1956,37 @@ contains
       print*,iter,err
       if(abs(err)<eps)return
     enddo
-    stop "ERROR chemical_potential: failed after 200 iterations"
-  end function chemical_potential
-
-
+    stop "ERROR chemical_potential_lapack: failed after 200 iterations"
+  end function chemical_potential_lapack
 
 
   ! Build the global zero-temperature occupied bases from the
   ! globally stored sector eigensystems. A state at MU is reported
   ! and excluded because it does not define an idempotent projector.
-  subroutine setup_occupied_bases()
+  subroutine setup_occupied_bases_lapack()
     if(spin_blocks==0)return
     if(spin_blocks==1.and.allocated(Uocc_up))return
     if(spin_blocks==2.and.allocated(Uocc_up).and. &
       allocated(Uocc_down))return
     if(.not.allocated(U_up).or..not.allocated(Ev_up)) &
-      error stop "setup_occupied_bases: up eigensystem is not set"
-    call set_occupied_basis(U_up,Ev_up,"up",Uocc_up,Nocc_up)
+      error stop "setup_occupied_bases_lapack: up eigensystem is not set"
+    call set_occupied_basis_lapack(U_up,Ev_up,"up",Uocc_up,Nocc_up)
     if(spin_blocks==1)then
       Nocc_down = Nocc_up
     else
       if(.not.allocated(U_down).or..not.allocated(Ev_down)) &
-        error stop "setup_occupied_bases: down eigensystem is not set"
-      call set_occupied_basis(U_down,Ev_down,"down", &
+        error stop "setup_occupied_bases_lapack: down eigensystem is not set"
+      call set_occupied_basis_lapack(U_down,Ev_down,"down", &
         Uocc_down,Nocc_down)
     endif
     Nocc = Nocc_up+Nocc_down
-  end subroutine setup_occupied_bases
-
-
+  end subroutine setup_occupied_bases_lapack
 
 
   ! Extract the columns with E<MU from one ordered dense eigensystem.
   ! The routine returns the explicit occupied basis and its rank, while
   ! rejecting empty or completely occupied sectors.
-  subroutine set_occupied_basis(evec,eval,sector,Uocc,noccupied)
+  subroutine set_occupied_basis_lapack(evec,eval,sector,Uocc,noccupied)
     complex(8),dimension(:,:),intent(in)              :: evec
     real(8),dimension(:),intent(in)                   :: eval
     character(len=*),intent(in)                       :: sector
@@ -1754,26 +1997,23 @@ contains
     !
     n = size(eval)
     if(any(shape(evec)/=[n,n])) &
-      error stop "set_occupied_basis: invalid eigenvector shape"
+      error stop "set_occupied_basis_lapack: invalid eigenvector shape"
     if(n>1.and.any(eval(2:)<eval(:n-1))) &
-      error stop "set_occupied_basis: eigenvalues are not ordered"
+      error stop "set_occupied_basis_lapack: eigenvalues are not ordered"
     if(any(abs(eval-mu)<=mu_tol)) &
       write(*,*)"occupied levels warning: level at MU in ",trim(sector)
     noccupied = count(eval<mu-mu_tol)
     if(noccupied<1.or.noccupied>=n) &
-      error stop "set_occupied_basis: empty or complete sector"
+      error stop "set_occupied_basis_lapack: empty or complete sector"
     allocate(Uocc(n,noccupied),source=evec(:,1:noccupied))
     write(*,*)"Occupied states [",trim(sector),"]:",noccupied
-  end subroutine set_occupied_basis
-
-
-
+  end subroutine set_occupied_basis_lapack
 
 
   !------------------------------------------------------------------
-  ! Smearing the Fermi step function using temperature cutoff
+  ! smearing_lapack the Fermi step function using temperature cutoff
   !------------------------------------------------------------------
-  function smearing(state,u,evals,beta,mu) result(weight)
+  function smearing_lapack(state,u,evals,beta,mu) result(weight)
     complex(8),dimension(:)   :: state
     complex(8),dimension(:,:) :: u
     real(8),dimension(:)      :: evals
@@ -1791,13 +2031,7 @@ contains
         weight = weight+fw*abs(ww)**2
       enddo
     endif
-  end function smearing
-
-
-
-
-
-
+  end function smearing_lapack
 
 
   !------------------------------------------------------------------
@@ -1850,75 +2084,4 @@ contains
   end function TB_build_Rcoord
 
 
-
-
-
-
-
-
 end module BHZ_LCM
-
-
-
-
-
-
-
-
-
-
- ! !------------------------------------------------------------------
- ! ! calcola il numero di chern localmente nello spazio reale,
- ! ! alla bianco & resta, per strip obc su x e pbc su y.
- ! ! prende in input i proiettori p e q sulle bande occupate complessive,
- ! ! che sono matrici nx*nky x nx*nky
- ! ! get_local_chern is the unsymmetric version requiring less memory
- ! ! c(r) = -4 pi (2/v_uc) im tr (x_p y_q)
- ! !------------------------------------------------------------------
- ! subroutine local_chern_marker(U,lcm)
- !   complex(8),dimension(:,:),intent(in)      :: U    ![Nlso,Nlso]
- !   real(8),dimension(:,:),allocatable        :: lcm  ![Nx,Ny]
- !   !
- !   real(8),dimension(:,:),allocatable        :: R    ![Nlso,D=2]
- !   complex(8),dimension(:,:),allocatable     :: P,Q  ![Nlso,Nlso]
- !   complex(8),dimension(:,:,:,:),allocatable :: Q4   ![Nso,Nso,Nlat,Nlat]
- !   integer                                   :: i,j,ilat
- !   real(8)                                   :: Rx1,Ry2
- !   !
- !   call check_dimension("local_chern_marker")
- !   call assert_shape(U,[size(U,1),Nlso],"local_chern_marker","H")
- !   !
- !   allocate(P(Nlso,Nlso),Q(Nlso,Nlso))
- !   P = zero
- !   Q = zero
- !   !
- !   do j=1,Nocc
- !      P = P + outerprod(U(:,j),conjg(U(:,j)))
- !   enddo
- !   Q = zeye(Nlso) - P
- !   !
- !   allocate(R(Nlso,2))
- !   R = TB_build_Rcoord([Nx,Ny],to_home=.false.)
- !   do concurrent(i=1:Nlso,j=1:Nlso)
- !      rx1 = R(i,1)
- !      ry2 = R(j,2)
- !      Q(i,j) = rx1*ry2*Q(i,j)
- !   enddo
- !   !
- !   Q = matmul(P, matmul(Q,P))
- !   !
- !   allocate(Q4(Nso,Nso,Nlat,Nlat))
- !   Q4 = reshape_rank2_to_rank4(Q,Nso,Nlat)
- !   !
- !   if(allocated(lcm))deallocate(lcm)
- !   allocate(lcm(Nx,Ny))
- !   lcm=0d0
- !   do i = 1,Nx
- !      do j = 1,Ny
- !         ilat = i + (j-1)*Nx
- !         lcm(i,j) = lcm(i,j) + dimag(trace(Q4(:,:,ilat,ilat)) )*4*pi
- !      enddo
- !   enddo
- !   !
- !   return
- ! end subroutine local_chern_marker
