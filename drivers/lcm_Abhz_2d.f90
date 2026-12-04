@@ -1,8 +1,9 @@
 ! Post-process one saved Anderson or mean-field disorder seed.
-! INPUTFILE identifies the original seed input; its saved `used.` copy,
-! disorder realization and optional `params.restart` are read from
-! PREFIX/seed_IDUM. Command-line options select LCM_BACKEND=LAPACK or
-! SCALAPACK, SOLUTION_KIND=free or mf, and optional LCM_MAP=true.
+! INPUTFILE must name the seed's saved `used.` input. Its model
+! parameters, PREFIX and IDUM are read once; disorder and optional
+! `params.restart` are then read from PREFIX/seed_IDUM. Command-line
+! options select LCM_BACKEND=LAPACK or SCALAPACK, SOLUTION_KIND=free
+! or mf, and optional LCM_MAP=true.
 ! The serial path runs with one process. The ScaLAPACK path uses the
 ! launched MPI ranks for one seed and writes results on rank zero.
 program lcm_postprocess_Abhz
@@ -28,7 +29,6 @@ program lcm_postprocess_Abhz
   integer                          :: ierr,rank,nproc,unit,status
   logical                          :: make_map,is_mf,exists,do_localizer
   character(len=16)                :: backend,solution_kind
-  character(len=512)               :: solution_input
   character(len=16)                :: output_boundary
   !
   call MPI_Init(ierr)
@@ -42,9 +42,15 @@ program lcm_postprocess_Abhz
     if(ierr/=0)error stop "lcm_postprocess_Abhz: cannot redirect worker output"
   endif
   !
-  call parse_input_file(inputFILE,"ABHZ.conf")
-  call read_input(inputFILE)
-  solution_input="used."//file_basename(trim(inputFILE))
+  call parse_input_file(inputFILE,"")
+  if(len_trim(inputFILE)==0) &
+    error stop "lcm_postprocess_Abhz: INPUTFILE must name a saved used.* input"
+  if(index(file_basename(trim(inputFILE)),"used.")/=1) &
+    error stop "lcm_postprocess_Abhz: INPUTFILE must name a saved used.* input"
+  inquire(file=trim(inputFILE),exist=exists)
+  if(.not.exists) &
+    error stop "lcm_postprocess_Abhz: saved seed input does not exist"
+  call read_input(trim(inputFILE))
   backend       =to_lower(str(get_option("LCM_BACKEND","lapack")))
   solution_kind =to_lower(str(get_option("SOLUTION_KIND","free")))
   make_map      =parse_logical(get_option("LCM_MAP","false"))
@@ -63,12 +69,8 @@ program lcm_postprocess_Abhz
    case default ;error stop "lcm_postprocess_Abhz: SOLUTION_KIND must be free or mf"
   end select
   !
-  ! Enter the seed directory, then restore its saved physical input.
+  ! Enter the seed directory selected by PREFIX and IDUM from INPUTFILE.
   call set_seed_wd()
-  inquire(file=trim(solution_input),exist=exists)
-  if(.not.exists)error stop "lcm_postprocess_Abhz: saved seed input is missing"
-  !
-  call read_input(trim(solution_input))
   !
   call TB_set_ei([1d0,0d0],[0d0,1d0])
   call TB_set_bk([pi2,0d0],[0d0,pi2])
