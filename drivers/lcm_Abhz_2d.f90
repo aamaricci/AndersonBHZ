@@ -12,6 +12,7 @@ program lcm_postprocess_Abhz
   USE BHZ_LCM
   USE BHZ_LOCALIZER
   USE MPI
+  USE, INTRINSIC :: iso_fortran_env, ONLY: output_unit
   implicit none
 
   type(sparse_zmatrix_csr),target  :: base_up,base_down,base_full
@@ -33,6 +34,13 @@ program lcm_postprocess_Abhz
   call MPI_Init(ierr)
   call MPI_Comm_rank(MPI_COMM_WORLD,rank,ierr)
   call MPI_Comm_size(MPI_COMM_WORLD,nproc,ierr)
+  ! SciFortran input routines write progress messages on every rank.
+  ! Keep worker ranks silent on standard output while preserving stderr.
+  if(rank/=0)then
+    close(output_unit)
+    open(unit=output_unit,file="/dev/null",status="old",action="write",iostat=ierr)
+    if(ierr/=0)error stop "lcm_postprocess_Abhz: cannot redirect worker output"
+  endif
   !
   call parse_input_file(inputFILE,"ABHZ.conf")
   call read_input(inputFILE)

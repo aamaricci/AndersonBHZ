@@ -14,19 +14,18 @@ foo_ := $(shell pkg-config --exists dmft_tools && echo yes || echo no)
 ifneq ($(foo_),yes)
 $(error ERROR: dmft_tools is not installed or loaded)
 endif
-foo_ := $(shell pkg-config --exists edipack && echo yes || echo no)
-ifneq ($(foo_),yes)
-$(error ERROR: edipack is not installed or loaded)
-endif
+#foo_ := $(shell pkg-config --exists edipack && echo yes || echo no)
+#ifneq ($(foo_),yes)
+#$(error ERROR: edipack is not installed or loaded)
+#endif
 
-GLOB_INC+=$(shell pkg-config --cflags edipack dmft_tools scifor)
-GLOB_LIB+=$(shell pkg-config --libs   edipack dmft_tools scifor)
-SCALAPACK_BLACS_LIB?=
+GLOB_INC+=$(shell pkg-config --cflags dmft_tools scifor)
+GLOB_LIB+=$(shell pkg-config --libs   dmft_tools scifor)
+#SCALAPACK_BLACS_LIB?=
 LCM_LIBS=${GLOB_LIB}
-ifneq ($(strip $(SCALAPACK_BLACS_LIB)),)
-LCM_LIBS=$(filter-out -lmkl_blacs_intelmpi_lp64,${GLOB_LIB}) \
-	$(SCALAPACK_BLACS_LIB)
-endif
+#ifneq ($(strip $(SCALAPACK_BLACS_LIB)),)
+#LCM_LIBS=$(filter-out -lmkl_blacs_intelmpi_lp64,${GLOB_LIB}) $(SCALAPACK_BLACS_LIB)
+#endif
 
 
 ifeq ($(PLAT),intel)
@@ -36,8 +35,8 @@ AFLAG=-p -O0 -g -fpe0 -warn -warn errors -debug extended -traceback -check all,n
 endif
 
 ifeq ($(PLAT),gnu)
-NFLAG = -ffree-line-length-none -w  -fallow-argument-mismatch -O2
-FFLAG = -O3 -ffast-math -march=native -funroll-loops -ffree-line-length-none
+FFLAG = -ffree-line-length-none -w  -fallow-argument-mismatch -O2
+OFLAG = -O3 -ffast-math -march=native -funroll-loops -ffree-line-length-none
 DFLAG = -w -O0 -p -g -fimplicit-none -Wsurprising  -Waliasing -fwhole-file -fcheck=all -pedantic -fbacktrace -ffree-line-length-none
 AFLAG = -w -O0 -p -g  -fbacktrace -fwhole-file -fcheck=all -fbounds-check -fsanitize=address -fdebug-aux-vars -Wall -Waliasing -Wsurprising -Wampersand -Warray-bounds -Wc-binding-type -Wcharacter-truncation -Wconversion -Wdo-subscript -Wfunction-elimination -Wimplicit-interface -Wimplicit-procedure -Wintrinsic-shadow -Wintrinsics-std -Wno-align-commons -Wno-overwrite-recursive -Wno-tabs -Wreal-q-constant -Wunderflow -Wunused-parameter -Wrealloc-lhs -Wrealloc-lhs-all -Wfrontend-loop-interchange -Wtarget-lifetime
 endif
