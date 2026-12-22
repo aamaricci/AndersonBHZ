@@ -1,8 +1,8 @@
 program ed_bhz_2d_edge
   USE COMMON
-  USE BHZ_BUILD
-  USE BHZ_SOLVE
-  USE BHZ_LCM
+  USE TB_BUILD
+  USE TB_SOLVE
+  USE TB_LCM
   USE EDIPACK2INEQ
   implicit none
   real(8)                                     :: z2,sp_chern(2)
@@ -35,7 +35,7 @@ program ed_bhz_2d_edge
   call parse_input_variable(Wdis,"WDIS",inputFILE,default=0d0)
   call parse_input_variable(idum,"IDUM",inputFILE,default=1234567)
   call parse_input_variable(disorder_type,"DISORDER_TYPE",inputFILE,default=0)
-  call parse_input_variable(bhz_pbc,"BHZ_PBC",inputFILE,default=.true.)
+  call parse_input_variable(tb_pbc,"BHZ_PBC",inputFILE,default=.true.)
   call parse_input_variable(mh,"MH",inputFILE,default=1d0)
   call parse_input_variable(lambda,"LAMBDA",inputFILE,default=0.3d0)
   call parse_input_variable(spinsym,"SPINSYM",inputFILE,default=.true.)
@@ -103,7 +103,7 @@ program ed_bhz_2d_edge
 
 
   !< Build up disorder:
-  call setup_Abhz()
+  call setup_tb()
   allocate(Hloc(Nlat,Nspin,Nspin,Norb,Norb))
   do concurrent(ilat=1:Nlat,ispin=1:Nspin,jspin=1:Nspin,iorb=1:Norb,jorb=1:Norb)
      i = iorb + (ispin-1)*Norb + (ilat-1)*Nso

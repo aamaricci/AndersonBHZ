@@ -50,7 +50,9 @@ ifeq ($(BRANCH),_master)
 BRANCH=
 endif
 
-OBJS = COMMON.o BHZ_BUILD.o BHZ_SOLVE.o BHZ_SPECTRA.o BHZ_LOCALIZER.o BHZ_LCM.o
+TB_OBJS = COMMON.o TB_BUILD.o TB_SOLVE.o TB_LOCALIZER.o TB_LCM.o TB_DRIVERS.o
+OBJS = $(TB_OBJS) BHZ_SPECTRA.o
+
 
 F2PY=f2py
 
@@ -79,18 +81,31 @@ debug: compile
 
 
 
-compile: tb mf spectrum lcm born
+compile: tb tb_km mf spectrum lcm lcm_km born
 	@echo ""
 	@echo "Done"
 	@echo ""
 
-tb:FLAG:=${FFLAG}
-tb: ${OBJS}
-tb:
-	@echo ""
-	$(call colorecho,"compiling $(EXE).f90 ", 3)
-	$(FC) ${OBJS} $(FLAG)     drivers/$(EXE).f90 -o    $(DIREXE)/$(EXE) ${GLOB_INC} ${GLOB_LIB}
-	$(call colorecho,"created $(EXE) in  $(DIREXE)", 1)
+# Model-specific entry points share both driver procedures.
+.PHONY: tb tb_km km lcm lcm_km lcm-postprocess test_km
+km: tb_km
+lcm-postprocess: lcm
+tb tb_km lcm lcm_km test_km: FLAG:=$(FFLAG)
+
+tb: $(TB_OBJS)
+	$(FC) $(TB_OBJS) $(FLAG) drivers/$(EXE).f90 -o $(DIREXE)/$(EXE) $(GLOB_INC) $(GLOB_LIB)
+
+tb_km: $(TB_OBJS)
+	$(FC) $(TB_OBJS) $(FLAG) drivers/km_2d.f90 -o $(DIREXE)/km_2d $(GLOB_INC) $(GLOB_LIB)
+
+lcm: $(TB_OBJS)
+	$(FC) $(TB_OBJS) $(FLAG) drivers/lcm_$(EXE).f90 -o $(DIREXE)/lcm_$(EXE) $(GLOB_INC) $(LCM_LIBS)
+
+lcm_km: $(TB_OBJS)
+	$(FC) $(TB_OBJS) $(FLAG) drivers/lcm_km_2d.f90 -o $(DIREXE)/lcm_km_2d $(GLOB_INC) $(LCM_LIBS)
+
+test_km: $(TB_OBJS)
+	$(FC) $(TB_OBJS) $(FLAG) drivers/test_km.f90 -o $(DIREXE)/test_km_Abhz_2d $(GLOB_INC) $(LCM_LIBS)
 
 mf:FLAG:=${FFLAG}
 mf: ${OBJS}
@@ -110,18 +125,6 @@ spectrum:
 	install -m 755 $(SPECTRUM_SCRIPT) $(DIREXE)/merge_spectrum_stats.py
 	$(call colorecho,"installed merge_spectrum_stats.py in $(DIREXE)", 1)
 
-
-# Seed-local serial LAPACK or distributed ScaLAPACK LCM post-processing.
-lcm:FLAG:=${FFLAG}
-lcm: ${OBJS}
-lcm:
-	@echo ""
-	$(call colorecho,"compiling lcm_$(EXE).f90 ", 3)
-	$(FC) ${OBJS} $(FLAG) drivers/lcm_$(EXE).f90 -o $(DIREXE)/lcm_$(EXE) ${GLOB_INC} ${LCM_LIBS}
-	$(call colorecho,"created lcm_$(EXE) in $(DIREXE)", 1)
-
-# Retain the former target name as an alias for the LCM executable.
-lcm-postprocess: lcm
 
 # Lattice Born, self-consistent Born, and single-site CPA driver.
 born:FLAG:=${FFLAG}
@@ -160,11 +163,12 @@ clean:
 .f90.o:
 	$(FC) $(FLAG) -c $< ${GLOB_INC}
 
-BHZ_BUILD.o: COMMON.o
-BHZ_SOLVE.o: COMMON.o
-BHZ_SPECTRA.o: COMMON.o BHZ_BUILD.o
-BHZ_LOCALIZER.o: COMMON.o
-BHZ_LCM.o: COMMON.o BHZ_BUILD.o BHZ_SOLVE.o
+TB_BUILD.o: COMMON.o
+TB_SOLVE.o: COMMON.o
+BHZ_SPECTRA.o: COMMON.o TB_BUILD.o
+TB_LOCALIZER.o: COMMON.o
+TB_DRIVERS.o: TB_BUILD.o TB_SOLVE.o TB_LCM.o TB_LOCALIZER.o
+TB_LCM.o: COMMON.o TB_BUILD.o TB_SOLVE.o
 BHZ_BORN.o: COMMON.o
 
 version:

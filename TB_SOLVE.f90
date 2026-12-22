@@ -1,4 +1,4 @@
-MODULE BHZ_SOLVE
+MODULE TB_SOLVE
   USE COMMON
   implicit none
   private
@@ -11,9 +11,9 @@ MODULE BHZ_SOLVE
   integer,public                               :: Nocc=0
   integer,public                               :: Nocc_up=0,Nocc_down=0
 
-  public :: get_Abhz_EigenSolution
-  public :: compose_Abhz_EigenSolution
-  public :: free_Abhz_EigenSolution
+  public :: get_tb_EigenSolution
+  public :: compose_tb_EigenSolution
+  public :: free_tb_EigenSolution
   !
   public :: push_Bloch
   !
@@ -34,11 +34,13 @@ contains
 
 
   ! Compute diag[Theta(MU-SPH)] at zero temperature.
-  ! SPH remains owned by the caller.
+  ! SPH is square, N by N, and remains owned by the caller.
+  ! DENSITY(N) is allocated locally. No MPI communication is used.
   ! LAPACK uses a temporary dense copy and may optionally
-  ! return the complete ordered eigensystem in EVEC and EVAL.
-  ! CHEBYCHEV keeps SPH sparse and returns only DENSITIES.
-  subroutine get_Abhz_EigenSolution(spH,density,evec,eval)
+  ! return EVEC(N,N) and EVAL(N) in ascending energy order.
+  ! Both outputs must be requested together.
+  ! CHEBYCHEV keeps SPH sparse and returns only DENSITY.
+  subroutine get_tb_EigenSolution(spH,density,evec,eval)
     type(sparse_zmatrix_csr),target,intent(in)                 :: spH
     real(8),dimension(:),allocatable,intent(out)               :: density
     complex(8),dimension(:,:),allocatable,optional,intent(out) :: evec
@@ -50,12 +52,12 @@ contains
     ! Check the Hamiltonian and optional eigensystem contract.
     n = spH%Nrow
     !
-    if(n<1.or.spH%Ncol/=n)error stop "solve_Abhz: SPH must be a nonempty square matrix"
-    if(present(evec).neqv.present(eval)) error stop "solve_Abhz: EVEC and EVAL must be both present"
+    if(n<1.or.spH%Ncol/=n)error stop "get_tb_EigenSolution: SPH must be a nonempty square matrix"
+    if(present(evec).neqv.present(eval)) error stop "get_tb_EigenSolution: EVEC and EVAL must be both present"
     !
     ! Solve with the globally selected representation.
     allocate(density(n))
-    call start_timer("Solve Anderson BHZ sector N="//str(n))
+    call start_timer("Solve TB sector N="//str(n))
     !
     select case(method)
      case("lapack")
@@ -66,12 +68,11 @@ contains
         density(io) = sum(fermi_zero(levels-mu)*abs(dense(io,:))**2)
       enddo
       if(present(evec))then
-        allocate(evec,source=dense)
+        call move_alloc(dense,evec)
+        call move_alloc(levels,eval)
+      else
+        deallocate(dense,levels)
       endif
-      if(present(eval))then
-        allocate(eval,source=levels)
-      endif
-      deallocate(dense,levels)
       !
      case("chebychev")
       active_spH => spH
@@ -79,10 +80,10 @@ contains
       nullify(active_spH)
       !
      case default
-      error stop "solve_Abhz: invalid METHOD"
+      error stop "get_tb_EigenSolution: invalid METHOD"
     end select
     call stop_timer()
-  end subroutine get_Abhz_EigenSolution
+  end subroutine get_tb_EigenSolution
 
 
 
@@ -92,7 +93,7 @@ contains
   ! complete site-major basis and sort the combined spectrum into U,E.
   ! For SPIN_BLOCKS=1 the caller first reconstructs the down sector by
   ! time reversal; no diagonalization is performed here.
-  subroutine compose_Abhz_EigenSolution()
+  subroutine compose_tb_EigenSolution()
     complex(8),allocatable :: raw_vectors(:,:)
     real(8),allocatable    :: raw_levels(:)
     integer,allocatable    :: order(:)
@@ -100,11 +101,11 @@ contains
     !
     nblock = 2*Nlat
     if(.not.allocated(U_up).or..not.allocated(U_down)) &
-      error stop "rebuild_Abhz_solution: missing eigenvectors"
+      error stop "compose_tb_EigenSolution: missing eigenvectors"
     if(.not.allocated(Ev_up).or..not.allocated(Ev_down)) &
-      error stop "rebuild_Abhz_solution: missing eigenvalues"
+      error stop "compose_tb_EigenSolution: missing eigenvalues"
     if(size(Ev_up)/=nblock.or.size(Ev_down)/=nblock) &
-      error stop "rebuild_Abhz_solution: invalid eigenvalue size"
+      error stop "compose_tb_EigenSolution: invalid eigenvalue size"
     !
     allocate(raw_vectors(Nlso,Nlso),source=zero)
     allocate(raw_levels(Nlso),order(Nlso))
@@ -128,14 +129,14 @@ contains
     enddo
     call save_array("E.dat",E)
     deallocate(raw_vectors,raw_levels,order)
-  end subroutine compose_Abhz_EigenSolution
+  end subroutine compose_tb_EigenSolution
 
 
 
   ! Release all dense eigensystems, occupied bases and projected-spin
-  ! data owned by BHZ_SOLVE. The sparse Hamiltonians remain owned by
+  ! data owned by TB_SOLVE. The sparse Hamiltonians remain owned by
   ! the caller.
-  subroutine free_Abhz_EigenSolution()
+  subroutine free_tb_EigenSolution()
     if(allocated(U))deallocate(U)
     if(allocated(U_up))deallocate(U_up)
     if(allocated(U_down))deallocate(U_down)
@@ -150,7 +151,7 @@ contains
     Nocc_up   = 0
     Nocc_down = 0
     nullify(active_spH)
-  end subroutine free_Abhz_EigenSolution
+  end subroutine free_tb_EigenSolution
 
 
 
@@ -181,7 +182,7 @@ contains
     allocate(seed(n),source=zero)
     do io=1,n
       seed(io) = one
-      call cheb_projection(MatVec_Abhz,seed,[io],value,info)
+      call cheb_projection(MatVec_tb,seed,[io],value,info)
       if(info/=0) &
         error stop "cheb_density: Chebychev projection failed"
       density(io) = real(value(1),8)
@@ -236,7 +237,7 @@ contains
     if(size(v)/=n.or.size(w)/=n.or.size(rows)/=n) &
       error stop "apply_fermi_chebychev: invalid vector size"
     active_spH => spH
-    call cheb_projection(MatVec_Abhz,v,rows,w,info)
+    call cheb_projection(MatVec_tb,v,rows,w,info)
     nullify(active_spH)
     if(info/=0) &
       error stop "apply_fermi_chebychev: Chebychev projection failed"
@@ -294,17 +295,17 @@ contains
 
 
 
-  ! Apply the currently active sparse BHZ Hamiltonian to one vector.
+  ! Apply the currently active sparse TB Hamiltonian to one vector.
   ! This private callback connects SciFortran's Chebychev recurrence to
   ! the caller-owned CSR matrix selected by the surrounding operation.
-  subroutine MatVec_Abhz(Nloc,vin,vout)
+  subroutine MatVec_tb(Nloc,vin,vout)
     integer    :: Nloc
     complex(8) :: vin(Nloc),vout(Nloc)
     !
     if(.not.associated(active_spH)) &
-      error stop "MatVec_Abhz: no active sparse Hamiltonian"
+      error stop "MatVec_tb: no active sparse Hamiltonian"
     vout = active_spH%dot(vin)
-  end subroutine MatVec_Abhz
+  end subroutine MatVec_tb
 
 
 
@@ -448,4 +449,4 @@ contains
 
 
 
-end module BHZ_SOLVE
+end module TB_SOLVE

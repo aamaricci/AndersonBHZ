@@ -1,4 +1,7 @@
 *.mod
 *.o
-test
 /repo/
+drivers/test_km.f90
+examples
+test
+tests

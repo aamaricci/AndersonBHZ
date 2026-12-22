@@ -1,4 +1,4 @@
-module BHZ_LOCALIZER
+module TB_LOCALIZER
   USE COMMON
   USE, INTRINSIC :: IEEE_ARITHMETIC, only: ieee_value,ieee_quiet_nan
   implicit none
@@ -62,12 +62,12 @@ contains
     allocate(onsite(ns,ns,ny),link(ns,ns,ny),source=(0d0,0d0))
     do y=1,ny
       yp = modulo(y,ny)+1
-      theta_y = pi2*(y-1)/ny
       do x=1,nx
-        theta_x = pi2*(x-1)/nx
-        mass = 2d0-cos(theta_x)-cos(theta_y)+mu/scale
-        dirac = cmplx(sin(theta_x),-sin(theta_y),8)
         do orb=1,2
+          theta_x = pi2*(x-1+orbital_basis(orb,1))/nx
+          theta_y = pi2*(y-1+orbital_basis(orb,2))/ny
+          mass = 2d0-cos(theta_x)-cos(theta_y)+mu/scale
+          dirac = cmplx(sin(theta_x),-sin(theta_y),8)
           a = 2*(x-1)+orb
           i = ninternal*((y-1)*nx+x-1)+offset+orb
           onsite(a,a,y) = onsite(a,a,y)+mass
@@ -234,4 +234,4 @@ contains
     ok = .true.
   end subroutine factor_inertia
 
-end module BHZ_LOCALIZER
+end module TB_LOCALIZER

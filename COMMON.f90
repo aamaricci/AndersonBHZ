@@ -29,7 +29,7 @@ MODULE COMMON
   character(len=16)                    :: cheb_kind="jackson"
   integer,parameter,private            :: default_cheb_order=512
   integer                              :: cheb_order=default_cheb_order
-  logical                              :: bhz_pbc
+  logical                              :: tb_pbc
   real(8)                              :: mh
   real(8)                              :: lambda
   real(8)                              :: wmix
@@ -47,6 +47,19 @@ MODULE COMMON
   integer                              :: topology_min_runners=32
   real(8)                              :: topology_sem_tol=0.02d0
   real(8)                              :: localizer_scale=0d0
+  !
+  ! Lattice model selector and Kane-Mele parameters.
+  character(len=16)                    :: model="bhz"
+  real(8)                              :: km_t=1d0
+  real(8)                              :: km_t2=0.25d0
+  real(8)                              :: km_phase=1.5707963267948966d0  ! pi/2
+  real(8)                              :: km_rashba=0d0
+  real(8)                              :: km_mass=0d0
+  !
+  ! Internal orbital offset table: orbital_basis(io,alpha) is the
+  ! fractional coordinate along e_alpha of orbital io within its cell.
+  ! Allocated after Nso is known; default zero (BHZ square lattice).
+  real(8),allocatable,dimension(:,:),public :: orbital_basis
 
   real(8)                              :: Uloc,Jh,sb_field
   !Random
@@ -99,16 +112,29 @@ contains
   ! driver. INPUTFILE is supplied by the caller and may come from the
   ! command line. METHOD is
   ! selected from its first letter: L means LAPACK and C Chebychev.
-  subroutine read_input(InputFile)
+  ! DRIVER_MODEL defaults to bhz. Reject mismatched saved inputs.
+  ! Each MPI rank reads the same parameters and fractional basis.
+  subroutine read_input(InputFile,driver_model)
+    character(len=*),optional,intent(in) :: driver_model
+    character(len=16)                    :: expected
     character(len=*),intent(in)  :: InputFile
     !
+    expected = "bhz"
+    if(present(driver_model))expected=driver_model
     ! Common model, disorder and representation controls.
     call parse_input_variable(prefix,"PREFIX",InputFile,default=".")
     call parse_input_variable(Nx,"NX",InputFile,default=10)
     call parse_input_variable(Wdis,"WDIS",InputFile,default=0d0)
     call parse_input_variable(idum,"IDUM",InputFile,default=1234567)
+    call parse_input_variable(model,"MODEL",InputFile,default=trim(expected),&
+      comment="Lattice model: bhz or km")
+    call parse_input_variable(km_t,"KM_T",InputFile,default=1d0)
+    call parse_input_variable(km_t2,"KM_T2",InputFile,default=0.25d0)
+    call parse_input_variable(km_phase,"KM_PHASE",InputFile,default=1.5707963267948966d0)
+    if(expected=="km")call parse_input_variable(km_rashba,"KM_RASHBA",InputFile,default=0d0)
+    call parse_input_variable(km_mass,"KM_MASS",InputFile,default=0d0)
     call parse_input_variable(disorder_type,"DISORDER_TYPE",InputFile,default=0)
-    call parse_input_variable(bhz_pbc,"BHZ_PBC",InputFile,default=.true.)
+    call parse_input_variable(tb_pbc,"BHZ_PBC",InputFile,default=.true.)
     call parse_input_variable(mh,"MH",InputFile,default=3d0)
     call parse_input_variable(lambda,"LAMBDA",InputFile,default=0.3d0)
     call parse_input_variable(spin_blocks,"SPIN_BLOCKS",InputFile,default=2,&
@@ -173,6 +199,14 @@ contains
     !
     ! Validate individual values and coupled selections.
     call validate_spin_selection("read_input")
+    model = to_lower(trim(model))
+    if(model/="bhz".and.model/="km") &
+      error stop "read_input: MODEL must be bhz or km"
+    if(model/=expected)error stop "read_input: MODEL does not match driver"
+    if(model=="km".and.km_rashba/=0d0.and.spin_blocks/=0) &
+      error stop "read_input: KM_RASHBA requires SPIN_BLOCKS=0"
+    if(model=="km".and.disorder_type/=0) &
+      error stop "read_input: KM supports only DISORDER_TYPE=0"
     if(Nx<2)error stop "read_input: lattice size must be at least 2"
     if(Wdis<0d0)error stop "read_input: WDIS must be nonnegative"
     if(lambda<0d0)error stop "read_input: LAMBDA must be nonnegative"
@@ -192,6 +226,11 @@ contains
     Nlat = Nk
     Nso  = 4
     Nlso = Nlat*Nso
+    if(allocated(orbital_basis))deallocate(orbital_basis)
+    allocate(orbital_basis(Nso,2))
+    orbital_basis = 0d0
+    ! Site-major order (A up,B up,A down,B down).
+    if(model=="km")orbital_basis(2:4:2,:) = 1d0/3d0
     temp = 0d0
     call add_ctrl_var(2,"NORB")
     call add_ctrl_var(2,"NSPIN")
@@ -548,6 +587,22 @@ contains
   end subroutine add_to
 
 
+
+
+
+  ! Set the internal orbital offset table from the caller-supplied array.
+  ! BASIS must have shape [Nso,2]; orbital_basis is allocated to that shape.
+  ! Fractional coordinates: orbital_basis(io,alpha) is the offset of orbital
+  ! io along direction alpha (in units of e_alpha). Default is zero (BHZ).
+  subroutine set_orbital_basis(basis)
+    real(8),intent(in) :: basis(:,:)
+    !
+    if(size(basis,1)/=Nso.or.size(basis,2)/=2) &
+      error stop "set_orbital_basis: basis must have shape [Nso,2]"
+    if(allocated(orbital_basis))deallocate(orbital_basis)
+    allocate(orbital_basis(Nso,2))
+    orbital_basis = basis
+  end subroutine set_orbital_basis
 
 
 end module COMMON

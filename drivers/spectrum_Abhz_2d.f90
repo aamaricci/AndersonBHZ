@@ -2,7 +2,7 @@
 !> and write compact site/disorder spectral statistics.
 program spectrum_bhz_2d_Anderson
   USE COMMON
-  USE BHZ_BUILD
+  USE TB_BUILD
   USE BHZ_SPECTRA
   implicit none
 
@@ -40,12 +40,12 @@ program spectrum_bhz_2d_Anderson
   call TB_set_bk([pi2,0d0],[0d0,pi2])
   select case(spin_blocks)
    case(1)
-    call setup_Abhz(spH=spHup,spin=1)
+    call setup_tb(spH=spHup,spin=1)
    case(2)
-    call setup_Abhz(spH=spHup,spin=1)
-    call setup_Abhz(spH=spHdown,spin=-1,verbose=.false.)
+    call setup_tb(spH=spHup,spin=1)
+    call setup_tb(spH=spHdown,spin=-1,verbose=.false.)
    case(0)
-    call setup_Abhz(spH=spHfull,spin=0)
+    call setup_tb(spH=spHfull,spin=0)
   end select
 
   ! The MF spectrum is one additional solve at the final mixed fields.
@@ -78,7 +78,7 @@ program spectrum_bhz_2d_Anderson
   if(spHmf_down%status)call spHmf_down%free()
   if(spHmf_full%status)call spHmf_full%free()
   if(allocated(params))deallocate(params)
-  call free_Abhz()
+  call free_tb()
   call reset_seed_wd()
 
 contains

@@ -1,7 +1,7 @@
-MODULE BHZ_LCM
+MODULE TB_LCM
   ! Module guide:
   ! 1. LCM_SpinChern_numbers and LCM_SpinChern_marker are generic public
-  !    entry points. LAPACK forms use the eigensystem held by BHZ_SOLVE;
+  !    entry points. LAPACK forms use the eigensystem held by TB_SOLVE;
   !    ScaLAPACK forms take SCALAPACK_GRID and sparse Hamiltonians.
   ! 2. Chern numbers and local Chern-marker maps are grouped by task.
   !    Marker implementations are further grouped into OBC and PBC.
@@ -16,8 +16,8 @@ MODULE BHZ_LCM
   ! their implementations: Ceresoli-Resta (2007), Bianco-Resta (2011),
   ! and Bau-Marrazzo (2024).
   USE COMMON
-  USE BHZ_BUILD, only: Sz
-  USE BHZ_SOLVE
+  USE TB_BUILD, only: Sz
+  USE TB_SOLVE
   USE mpi
   implicit none
   private
@@ -47,7 +47,7 @@ MODULE BHZ_LCM
 
 
   ! Global spin-Chern values. The LAPACK specific uses the current
-  ! BHZ_SOLVE state. The ScaLAPACK specific accepts a grid and CSR
+  ! TB_SOLVE state. The ScaLAPACK specific accepts a grid and CSR
   ! Hamiltonians; its values are replicated on every MPI rank. Optional
   ! marker outputs must be supplied as an up/down pair.
   interface LCM_SpinChern_numbers
@@ -176,23 +176,26 @@ contains
 
 
   !+------------------------------------------------------------------+
-  ! Compute a spin-resolved Chern number of a clean Bloch Hamiltonian on
-  ! a periodic k mesh. The method uses discretized Berry-link phases;
-  ! SPIN=0 returns the half difference of the two conserved-spin
-  ! sectors.
-  !+------------------------------------------------------------------+
+  ! Serial half-filled Bloch reference on a periodic NKVEC mesh.
+  ! HK is [4,4,product(NKVEC)]. SPIN=1,2 selects one sector and
+  ! SPIN=0 (default) returns their signed half difference. Optional
+  ! BERRY(Nkx,Nky) contains the corresponding plaquette contributions.
+  ! KM uses projected spin and requires a gap about zero in P Sz P.
+  ! BHZ retains the legacy energy ordering and sign convention.
   function Bloch_SpinChern(Hk,Nkvec,spin,berry) result(sp_chern)
     complex(8),intent(in),dimension(:,:,:)      :: Hk    ![Nlso][Nlso][Nktot]
     integer,intent(in),dimension(2)             :: Nkvec ![Nk1][Nk2]: prod(Nkvec)=Nktot
-    integer,optional                            :: spin
+    integer,optional,intent(in)                 :: spin
     real(8),dimension(:,:),allocatable,optional :: berry
     real(8)                                     :: sp_chern
     !
+    complex(8)                                  :: projected(2,2)
+    real(8)                                     :: polarization(2)
     integer                                     :: spin_
     integer                                     :: Nocc
     integer                                     :: Nktot
     integer                                     :: Nkx,Nky
-    integer                                     :: i,j,ispin
+    integer                                     :: ispin
     integer                                     :: ikx,iky
     integer                                     :: ikxP,ikyP
     integer                                     :: ik,iocc
@@ -200,11 +203,21 @@ contains
     real(8),dimension(:),allocatable            :: Eigval ![Nlso]
     complex(8),dimension(:,:,:,:),allocatable   :: BlochStates ![Nkx][Nky][Noccupied][Nlso]
     complex(8),dimension(4)                     :: Ulink
-    real(8)                                     :: berry_phase,chern(2)
+    real(8)                                     :: flux(2),weight(2),chern(2)
     integer                                     :: unit
-    logical                                     :: bool
     !
-    spin_ = 0;if(present(spin))spin_=spin
+    spin_ = 0
+    if(present(spin))spin_=spin
+    select case(spin_)
+     case(0)
+      weight = [0.5d0,-0.5d0]
+      if(model=="bhz")weight = -weight
+     case(1,2)
+      weight = 0d0
+      weight(spin_) = 1d0
+     case default
+      error stop "Bloch_SpinChern: SPIN must be 0, 1 or 2"
+    end select
     Nocc  = Nso/2
     Nkx   = Nkvec(1)
     Nky   = Nkvec(2)
@@ -228,6 +241,16 @@ contains
         ik=ik+1
         Eigvec = Hk(:,:,ik)
         call eigh(Eigvec,Eigval)
+        ! Resolve the occupied KM doublet by projected spin. Energy
+        ! ordering alone mixes the sectors at Kramers degeneracies.
+        if(model=="km")then
+          projected = matmul(conjg(transpose(Eigvec(:,:2))), &
+            matmul(GammaS,Eigvec(:,:2)))
+          call eigh(projected,polarization)
+          if(polarization(1)>=-1d-10.or.polarization(2)<=1d-10) &
+            error stop "Bloch_SpinChern: closed projected spin gap"
+          Eigvec(:,:2) = matmul(Eigvec(:,:2),projected(:,2:1:-1))
+        endif
         do iocc=1,Nocc
           BlochStates(ikx,iky,iocc,:) = Eigvec(:,iocc)
         enddo
@@ -236,47 +259,35 @@ contains
     deallocate(Eigvec,Eigval)
     !
     !
-    !2. Evaluate the Berry Curvature
+    ! Accumulate oriented plaquette phases in each sector.
     chern=0d0
     do ikx= 1, Nkx
       ikxP = modulo(ikx,Nkx) + 1
       do iky= 1, Nky
         ikyP = modulo(iky,Nky) + 1
         !
-        select case(spin_)
-         case default;stop "Bloch_SpinChern error: spin != {0,1,2}: 0=Z2/Both, 1=UP, 2=DW"
-         case(0)
-          do ispin=1,2
-            Ulink(1)    = dot_product(BlochStates(ikx,iky,ispin,:)  , BlochStates(ikx,ikyP,ispin,:))
-            Ulink(2)    = dot_product(BlochStates(ikx,ikyP,ispin,:) , BlochStates(ikxP,ikyP,ispin,:))
-            Ulink(3)    = dot_product(BlochStates(ikxP,ikyP,ispin,:), BlochStates(ikxP,iky,ispin,:))
-            Ulink(4)    = dot_product(BlochStates(ikxP,iky,ispin,:) , BlochStates(ikx,iky,ispin,:))
-            berry_phase = -dimag(zlog( product(Ulink(:))  ))/pi2
-            chern(ispin)= chern(ispin) + berry_phase
-          enddo
-          sp_chern = 0.5d0*(chern(1)-chern(2))
-          open(unit=free_unit(unit),file="Hk_to_z2.dat")
-          write(unit,*)sp_chern
-          close(unit)
-         case(1,2)
-          ispin=spin_
-          Ulink(1)    = dot_product(BlochStates(ikx,iky,ispin,:)  , BlochStates(ikx,ikyP,ispin,:))
-          Ulink(2)    = dot_product(BlochStates(ikx,ikyP,ispin,:) , BlochStates(ikxP,ikyP,ispin,:))
-          Ulink(3)    = dot_product(BlochStates(ikxP,ikyP,ispin,:), BlochStates(ikxP,iky,ispin,:))
-          Ulink(4)    = dot_product(BlochStates(ikxP,iky,ispin,:) , BlochStates(ikx,iky,ispin,:))
-          berry_phase = dimag(zlog( product(Ulink(:))  ))/pi2
-          chern(ispin)= chern(ispin) + berry_phase
-          if(present(berry))&
-            berry(ikx,iky) = berry_phase!*one_over_area=Nkx/pi2*Nkx/pi2
-          sp_chern = chern(ispin)
-          open(unit=free_unit(unit),file="Hk_to_spin_Chern_s"//str(spin_)//".dat")
-          write(unit,*)sp_chern
-          close(unit)
-        end select
+        flux = 0d0
+        do ispin=1,2
+          if(weight(ispin)==0d0)cycle
+          Ulink(1) = dot_product(BlochStates(ikx,iky,ispin,:),BlochStates(ikx,ikyP,ispin,:))
+          Ulink(2) = dot_product(BlochStates(ikx,ikyP,ispin,:),BlochStates(ikxP,ikyP,ispin,:))
+          Ulink(3) = dot_product(BlochStates(ikxP,ikyP,ispin,:),BlochStates(ikxP,iky,ispin,:))
+          Ulink(4) = dot_product(BlochStates(ikxP,iky,ispin,:),BlochStates(ikx,iky,ispin,:))
+          flux(ispin) = dimag(zlog(product(Ulink)))/pi2
+        enddo
+        chern = chern + flux
+        if(present(berry))berry(ikx,iky) = dot_product(weight,flux)
       enddo
     enddo
     !
-    !
+    sp_chern = dot_product(weight,chern)
+    if(spin_==0)then
+      open(newunit=unit,file="Hk_to_z2.dat",status="replace")
+    else
+      open(newunit=unit,file="Hk_to_spin_Chern_s"//str(spin_)//".dat",status="replace")
+    endif
+    write(unit,*)sp_chern
+    close(unit)
   end function Bloch_SpinChern
 
 
@@ -289,7 +300,7 @@ contains
   !==================================================================
   ! Return the two serial LAPACK single-point Chern invariants for the
   ! physical spin sectors selected by SPIN_BLOCKS. Eigenvectors and
-  ! spectra must already be present in BHZ_SOLVE module state.
+  ! spectra must already be present in TB_SOLVE module state.
   !
   ! Implement the dense branch of LCM_SpinChern_numbers. Conserved-spin
   ! modes use their occupied bases; full mode splits the occupied space
@@ -531,13 +542,7 @@ contains
       error stop "single_point_chern_scalapack: invalid internal dimension"
     call system_clock(tick_start,tick_rate)
     call TB_get_bk(b(:,1),b(:,2))
-    allocate(rcoord(n,2))
-    do i=1,n
-      ilat=(i-1)/ninternal+1
-      ix=modulo(ilat-1,Nx)+1
-      iy=(ilat-1)/Nx+1
-      rcoord(i,:)=[dble(ix)/dble(Nx),dble(iy)/dble(Ny)]
-    enddo
+    rcoord = TB_build_Rcoord([Nx,Ny],ninternal=ninternal)
     allocate(phase(n,2))
     do i=1,n
       angle=dot_product(rcoord(i,:),b(:,1))
@@ -681,7 +686,7 @@ contains
     select case(spin_blocks)
      case(1)
       call setup_occupied_bases_lapack()
-      if(bhz_pbc)then
+      if(tb_pbc)then
         call pbc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
       else
         call obc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
@@ -689,7 +694,7 @@ contains
       allocate(marker_down,source=-marker_up)
      case(2)
       call setup_occupied_bases_lapack()
-      if(bhz_pbc)then
+      if(tb_pbc)then
         call pbc_local_chern_marker_basis_lapack(Uocc_up,2,marker_up)
         call pbc_local_chern_marker_basis_lapack(Uocc_down,2,marker_down)
       else
@@ -697,7 +702,7 @@ contains
         call obc_local_chern_marker_basis_lapack(Uocc_down,2,marker_down)
       endif
      case(0)
-      if(bhz_pbc)then
+      if(tb_pbc)then
         call pbc_local_spin_chern_marker_lapack(spin=2,lcm=marker_up)
         call pbc_local_spin_chern_marker_lapack(spin=1,lcm=marker_down)
       else
@@ -741,7 +746,7 @@ contains
     !
     if(nocc<1.or.size(uocc,1)/=mrow.or.size(uocc,2)/=local_occ) &
       error stop "single_point_marker_map_scalapack: invalid occupied basis"
-    if(bhz_pbc)then
+    if(tb_pbc)then
       call pbc_local_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
     else
       call obc_local_marker_map_scalapack(grid,uocc,nocc,ninternal,marker)
@@ -1233,7 +1238,7 @@ contains
     real(8),allocatable,intent(out)          :: marker(:,:)
     complex(8),allocatable                   :: v1(:,:),v2(:,:),vm1(:,:),vm2(:,:)
     complex(8),allocatable                   :: p(:,:),work(:,:),phase(:,:)
-    real(8),allocatable                      :: local_map(:),global_map(:)
+    real(8),allocatable                      :: local_map(:),global_map(:),rcoord(:,:)
     real(8)                                  :: b(2,2),angle
     integer                                  :: n,mrow,mcol,local_occ,i,gi,ilat
     integer                                  :: jlocal,owner,ierr,info
@@ -1256,13 +1261,11 @@ contains
     if(info/=0)error stop "pbc_local_marker_map_scalapack: DESCINIT failed for P"
     !
     call TB_get_bk(b(:,1),b(:,2))
+    rcoord = TB_build_Rcoord([Nx,Ny],ninternal=ninternal)
     do i=1,n
-      ilat=(i-1)/ninternal+1
-      angle=dot_product([dble(modulo(ilat-1,Nx)+1)/dble(Nx), &
-        dble((ilat-1)/Nx+1)/dble(Ny)],b(:,1))
+      angle=dot_product(rcoord(i,:),b(:,1))
       phase(i,1)=cmplx(cos(angle),sin(angle),8)
-      angle=dot_product([dble(modulo(ilat-1,Nx)+1)/dble(Nx), &
-        dble((ilat-1)/Nx+1)/dble(Ny)],b(:,2))
+      angle=dot_product(rcoord(i,:),b(:,2))
       phase(i,2)=cmplx(cos(angle),sin(angle),8)
     enddo
     call dual_basis_scalapack(grid,uocc,nocc,phase(:,1),v1)
@@ -1592,6 +1595,7 @@ contains
      case default
       error stop "coordinate_scalapack: AXIS must be 1 or 2"
     end select
+    value = value + orbital_basis(modulo(index-1,ninternal)+1,axis)
   end function coordinate_scalapack
 
 
@@ -1993,12 +1997,13 @@ contains
     complex(8),dimension(:,:),allocatable,intent(out) :: Uocc
     integer,intent(out)                               :: noccupied
     real(8),parameter                                 :: mu_tol=1d-12
+    real(8),parameter                                 :: order_tol=1d-10
     integer                                           :: n
     !
     n = size(eval)
     if(any(shape(evec)/=[n,n])) &
       error stop "set_occupied_basis_lapack: invalid eigenvector shape"
-    if(n>1.and.any(eval(2:)<eval(:n-1))) &
+    if(n>1.and.any(eval(2:)<eval(:n-1)-order_tol)) &
       error stop "set_occupied_basis_lapack: eigenvalues are not ordered"
     if(any(abs(eval-mu)<=mu_tol)) &
       write(*,*)"occupied levels warning: level at MU in ",trim(sector)
@@ -2036,7 +2041,7 @@ contains
 
   !------------------------------------------------------------------
   ! Returns the coordinates of the orbitals in the supercell.
-  ! >> THIS WORKS ONLY FOR THE SQUARE LATTICE SO FAR <<
+  ! Both lattices use primitive coordinates with fractional offsets.
   !------------------------------------------------------------------
   function TB_build_Rcoord(Nvec,to_home,ninternal) result(Rcoord)
     integer,dimension(:)               :: Nvec     ![Nx,Ny]
@@ -2049,6 +2054,7 @@ contains
     real(8),dimension(2)               :: e1,e2
     integer                            :: igrd,io,i,nint
     integer                            :: ir,ix,iy,iz,Nr(3),D
+    real(8)                        :: position(2)
     logical :: rescale
     !
     rescale = .true. ;if(present(to_home))rescale=to_home
@@ -2076,12 +2082,14 @@ contains
       do ix=1,Nr(1)
         do io=1,nint
           ir=ir+1
-          Rcoord(ir,:) = dble(ix)*e1(1:D) + dble(iy)*e2(1:D)
-          if(rescale)Rcoord(ir,:) = dble(ix)/Nr(1)*e1(1:D) + dble(iy)/Nr(2)*e2(1:D)
+          position = dble([ix,iy])
+          if(allocated(orbital_basis))position = position + orbital_basis(io,:)
+          if(rescale)position = position/Nr(1:2)
+          Rcoord(ir,:) = position(1)*e1(1:D) + position(2)*e2(1:D)
         enddo
       enddo
     enddo
   end function TB_build_Rcoord
 
 
-end module BHZ_LCM
+end module TB_LCM

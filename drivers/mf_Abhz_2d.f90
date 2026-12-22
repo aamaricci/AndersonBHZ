@@ -1,8 +1,8 @@
 !> Solve the 2D BHZ + Kanamori n.n + Disorder model using Mean-Field
 program MF_bhz_2d_Anderson
   USE COMMON
-  USE BHZ_BUILD
-  USE BHZ_SOLVE
+  USE TB_BUILD
+  USE TB_SOLVE
   implicit none
   integer,parameter                             :: Norb=2,Nspin=2
   integer                                       :: io,ispin,iorb,ilat
@@ -25,12 +25,12 @@ program MF_bhz_2d_Anderson
   call TB_set_bk([pi2,0d0],[0d0,pi2])
   select case(spin_blocks)
   case(1)
-    call setup_Abhz(spH=spHij_up,spin=1)
+    call setup_tb(spH=spHij_up,spin=1)
   case(2)
-    call setup_Abhz(spH=spHij_up,spin=1)
-    call setup_Abhz(spH=spHij_down,spin=-1)
+    call setup_tb(spH=spHij_up,spin=1)
+    call setup_tb(spH=spHij_down,spin=-1)
   case(0)
-    call setup_Abhz(spH=spHij_full,spin=0)
+    call setup_tb(spH=spHij_full,spin=0)
   end select
   !
   !
@@ -89,8 +89,8 @@ program MF_bhz_2d_Anderson
   if(spHij_down%status)call spHij_down%free()
   if(spHij_full%status)call spHij_full%free()
   if(spHmf%status)call spHmf%free()
-  call free_Abhz_EigenSolution()
-  call free_Abhz()
+  call free_tb_EigenSolution()
+  call free_tb()
   call reset_seed_wd()
 
 
@@ -112,16 +112,16 @@ contains
     select case(spin_blocks)
     case(1)
       call set_mf_hamiltonian(spHij_up,a,spin=1)
-      call get_Abhz_EigenSolution(spHmf,dens_up)
+      call get_tb_EigenSolution(spHmf,dens_up)
       allocate(dens_down,source=dens_up)
     case(2)
       call set_mf_hamiltonian(spHij_up,a,spin=1)
-      call get_Abhz_EigenSolution(spHmf,dens_up)
+      call get_tb_EigenSolution(spHmf,dens_up)
       call set_mf_hamiltonian(spHij_down,a,spin=-1)
-      call get_Abhz_EigenSolution(spHmf,dens_down)
+      call get_tb_EigenSolution(spHmf,dens_down)
     case(0)
       call set_mf_hamiltonian(spHij_full,a,spin=0)
-      call get_Abhz_EigenSolution(spHmf,dens_full)
+      call get_tb_EigenSolution(spHmf,dens_full)
     end select
 
     if(spin_blocks/=0)then
@@ -180,7 +180,7 @@ contains
 
 
   ! Mean-field construction is shared with spectral post-processing
-  ! through BHZ_BUILD:build_mf_Abhz.
+  ! through TB_BUILD:build_mf_Abhz.
 
 
 
